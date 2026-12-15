@@ -1,0 +1,196 @@
+name: Build Story Weave Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: 'Strict SemVer release bump (auto, patch, minor, major)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+  push:
+    paths:
+      - 'Story_Weave_Mobile_app/**'
+      - '.github/workflows/build-apk.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: Story_Weave_Mobile_app
+        run: flutter pub get
+
+      - name: Resolve app release version metadata
+        id: app_meta
+        shell: bash
+        env:
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+          RELEASE_TYPE: ${{ inputs.release_type || 'auto' }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message || '' }}
+        run: |
+          set -euo pipefail
+          python scripts/update_apk_sizes.py --resolve-version >> "$GITHUB_OUTPUT"
+
+      - name: Build split release APKs
+        working-directory: Story_Weave_Mobile_app
+        run: >
+          flutter build apk --split-per-abi --release
+          --android-skip-build-dependency-validation
+          --build-name="${{ steps.app_meta.outputs.version_name }}"
+          --build-number="${{ steps.app_meta.outputs.build_number }}"
+          --dart-define="APP_VERSION=${{ steps.app_meta.outputs.version_name }}"
+          --dart-define="APP_BUILD_NUMBER=${{ steps.app_meta.outputs.build_number }}"
+
+      - name: Build universal release APK
+        working-directory: Story_Weave_Mobile_app
+        run: >
+          flutter build apk --release
+          --android-skip-build-dependency-validation
+          --build-name="${{ steps.app_meta.outputs.version_name }}"
+          --build-number="${{ steps.app_meta.outputs.build_number }}"
+          --dart-define="APP_VERSION=${{ steps.app_meta.outputs.version_name }}"
+          --dart-define="APP_BUILD_NUMBER=${{ steps.app_meta.outputs.build_number }}"
+
+      - name: Verify APKs and architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="Story_Weave_Mobile_app/build/app/outputs/flutter-apk"
+          UNIVERSAL="$APK_DIR/app-release.apk"
+
+          test -s "$UNIVERSAL"
+          unzip -Z1 "$UNIVERSAL" > /tmp/storyweave-apk-files.txt
+
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            if grep -q "^lib/${abi}/" /tmp/storyweave-apk-files.txt; then
+              echo "PASS: Universal APK contains $abi"
+            else
+              echo "FAIL: Universal APK is missing $abi"
+              exit 1
+            fi
+          done
+
+          for apk in \
+            app-release.apk \
+            app-arm64-v8a-release.apk \
+            app-armeabi-v7a-release.apk \
+            app-x86_64-release.apk
+          do
+            if [ ! -s "$APK_DIR/$apk" ]; then
+              echo "FAIL: Missing or empty APK: $apk"
+              exit 1
+            fi
+            echo "Verified: $apk"
+            ls -lh "$APK_DIR/$apk"
+            sha256sum "$APK_DIR/$apk"
+          done
+
+      - name: Stage APKs to web media directory
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p Story_Weave_Web/media
+          APK_DIR="Story_Weave_Mobile_app/build/app/outputs/flutter-apk"
+          MEDIA_DIR="Story_Weave_Web/media"
+
+          cp "$APK_DIR/app-release.apk" "$MEDIA_DIR/app-release.apk"
+          cp "$APK_DIR/app-arm64-v8a-release.apk" "$MEDIA_DIR/app-arm64-v8a-release.apk"
+          cp "$APK_DIR/app-armeabi-v7a-release.apk" "$MEDIA_DIR/app-armeabi-v7a-release.apk"
+          cp "$APK_DIR/app-x86_64-release.apk" "$MEDIA_DIR/app-x86_64-release.apk"
+
+          echo "APK files staged:"
+          ls -lh "$MEDIA_DIR"/*.apk
+
+      - name: Dynamically update APK sizes and version manifest
+        shell: bash
+        env:
+          APK_VERSION_NAME: ${{ steps.app_meta.outputs.version_name }}
+          APK_BUILD_NUMBER: ${{ steps.app_meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          python scripts/update_apk_sizes.py
+
+      - name: Commit and push updated APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -f \
+            Story_Weave_Web/media/app-release.apk \
+            Story_Weave_Web/media/app-arm64-v8a-release.apk \
+            Story_Weave_Web/media/app-armeabi-v7a-release.apk \
+            Story_Weave_Web/media/app-x86_64-release.apk \
+            Story_Weave_Web/media/app_version.json \
+            README.md
+
+          if git diff --cached --quiet; then
+            echo "No APK changes detected. Nothing to commit."
+          else
+            git commit -m "Auto-update Story Weave release APKs [skip ci]"
+            git pull --rebase origin main || true
+            git push origin HEAD:main
+          fi
+
+      - name: Upload universal APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StoryWeave-Universal-release
+          path: Story_Weave_Web/media/app-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload ARM64 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StoryWeave-arm64-v8a-release
+          path: Story_Weave_Web/media/app-arm64-v8a-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload ARMv7 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StoryWeave-armeabi-v7a-release
+          path: Story_Weave_Web/media/app-armeabi-v7a-release.apk
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload x86_64 APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: StoryWeave-x86_64-release
+          path: Story_Weave_Web/media/app-x86_64-release.apk
+          if-no-files-found: error
+          retention-days: 7

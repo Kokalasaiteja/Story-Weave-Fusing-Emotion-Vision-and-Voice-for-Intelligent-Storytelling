@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import '../config/app_version.dart';
 import '../theme/app_theme.dart';
+import 'app_update_dialog.dart';
 import 'day_night_switch.dart';
 
 class CustomDrawer extends StatelessWidget {
@@ -176,6 +178,12 @@ class CustomDrawer extends StatelessWidget {
           ),
           _buildNavItem(
             context: context,
+            icon: Icons.settings_rounded,
+            title: '⚙️ Server & Sync',
+            route: 'settings',
+          ),
+          _buildNavItem(
+            context: context,
             icon: Icons.star_rounded,
             title: '🌟 Motive & Vision',
             route: 'about',
@@ -212,6 +220,41 @@ class CustomDrawer extends StatelessWidget {
             ),
           ),
 
+          const SizedBox(height: 10),
+
+          Container(
+            margin: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: isDark ? const Color(0xFF141C33) : const Color(0xFFF1F5F9),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: ListTile(
+              leading: Icon(
+                Icons.system_update_rounded,
+                color: isDark ? AppTheme.primaryNeon : AppTheme.lightPrimary,
+              ),
+              title: Text(
+                'Check for App Update',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: isDark ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary,
+                ),
+              ),
+              subtitle: Text(
+                AppVersionConfig.displayVersion,
+                style: TextStyle(
+                  fontSize: 11,
+                  color: isDark ? AppTheme.darkTextSecondary : AppTheme.lightTextSecondary,
+                ),
+              ),
+              onTap: () {
+                Navigator.of(context).pop();
+                AppUpdateChecker.checkAndPrompt(context, manual: true);
+              },
+            ),
+          ),
+
           const Spacer(),
 
           // Fixed 2-Line Footer with Zero Extra Space Below
@@ -231,7 +274,7 @@ class CustomDrawer extends StatelessWidget {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    'Story Weave v1.0.0',
+                    'Story Weave ${AppVersionConfig.displayVersion}',
                     textAlign: TextAlign.center,
                     style: TextStyle(
                       color: isDark ? AppTheme.darkTextPrimary : AppTheme.lightTextPrimary,

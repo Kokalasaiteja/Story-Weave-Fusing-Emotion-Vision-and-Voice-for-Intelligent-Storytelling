@@ -37,17 +37,39 @@ class _HistoryScreenState extends State<HistoryScreen> {
   @override
   void initState() {
     super.initState();
-    _loadStories();
+    _loadAndSyncStories();
   }
 
   Future<void> _loadStories() async {
     setState(() => _isLoading = true);
     final stories = await StorageService.getSavedStories();
     if (mounted) {
+      final validIds = stories.map((s) => s.id).toSet();
       setState(() {
         _stories = stories;
+        _selectedStoryIds.removeWhere((id) => !validIds.contains(id));
         _isLoading = false;
       });
+    }
+  }
+
+  Future<void> _loadAndSyncStories({bool showFeedback = false}) async {
+    await _loadStories();
+    final synced = await StorageService.syncWithServer();
+    if (synced) {
+      await _loadStories();
+    }
+    if (showFeedback && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            synced
+                ? '🔄 Library synced with Story Weave server!'
+                : '⚠️ Could not reach server; showing local library.',
+          ),
+          backgroundColor: synced ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+        ),
+      );
     }
   }
 
@@ -188,6 +210,16 @@ class _HistoryScreenState extends State<HistoryScreen> {
                               fit: BoxFit.cover,
                               height: 220,
                               width: double.infinity,
+                              placeholder: (_, __) => Container(
+                                height: 220,
+                                color: isDark ? const Color(0xFF0F1524) : const Color(0xFFF1F5F9),
+                                child: Center(child: CircularProgressIndicator(color: primaryColor)),
+                              ),
+                              errorWidget: (_, __, ___) => Container(
+                                height: 220,
+                                color: isDark ? const Color(0xFF0F1524) : const Color(0xFFF1F5F9),
+                                child: Icon(Icons.broken_image_outlined, color: primaryColor, size: 42),
+                              ),
                             ),
                           ),
                           const SizedBox(height: 16),
@@ -237,10 +269,12 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                   try {
                                     final aud = await ApiService()
                                         .synthesizeAudio(currentStory.storyText);
+                                    if (!context.mounted) return;
                                     if (aud != null && aud.isNotEmpty) {
                                       final updated =
                                           currentStory.copyWith(audioUrl: aud);
                                       await StorageService.updateStory(updated);
+                                      if (!context.mounted) return;
                                       setModalState(() {
                                         currentStory = updated;
                                         isSynthesizing = false;
@@ -250,7 +284,9 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                       setModalState(() => isSynthesizing = false);
                                     }
                                   } catch (_) {
-                                    setModalState(() => isSynthesizing = false);
+                                    if (context.mounted) {
+                                      setModalState(() => isSynthesizing = false);
+                                    }
                                   }
                                 },
                               ),
@@ -281,8 +317,14 @@ class _HistoryScreenState extends State<HistoryScreen> {
                             const SizedBox(width: 12),
                             Expanded(
                               child: ElevatedButton.icon(
-                                icon: const Icon(Icons.share, size: 16, color: Colors.white),
-                                label: const Text('Share All', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                                icon: Icon(Icons.share, size: 16, color: isDark ? Colors.black : Colors.white),
+                                label: Text(
+                                  'Share All',
+                                  style: TextStyle(
+                                    color: isDark ? Colors.black : Colors.white,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
                                 style: ElevatedButton.styleFrom(
                                   backgroundColor: primaryColor,
                                   padding: const EdgeInsets.symmetric(vertical: 12),
@@ -322,6 +364,13 @@ class _HistoryScreenState extends State<HistoryScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Saved Stories'),
+        actions: [
+          IconButton(
+            tooltip: 'Sync with Website',
+            icon: Icon(Icons.sync_rounded, color: primaryColor),
+            onPressed: () => _loadAndSyncStories(showFeedback: true),
+          ),
+        ],
       ),
       body: Column(
         children: [
@@ -359,7 +408,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                     backgroundColor: isDark ? const Color(0xFF141C33) : const Color(0xFFF1F5F9),
                     labelStyle: TextStyle(
                       color: isSelected
-                          ? Colors.white
+                          ? (isDark ? Colors.black : Colors.white)
                           : (isDark ? Colors.white70 : AppTheme.lightTextSecondary),
                       fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
                       fontSize: 12,
@@ -484,7 +533,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
                           ],
                         ),
                       )
-                    : ListView.builder(
+                    : RefreshIndicator(
+                        color: primaryColor,
+                        onRefresh: () => _loadAndSyncStories(showFeedback: true),
+                        child: ListView.builder(
                         padding: const EdgeInsets.all(16),
                         itemCount: filtered.length,
                         itemBuilder: (context, i) {
@@ -530,6 +582,12 @@ class _HistoryScreenState extends State<HistoryScreen> {
                                               width: 70,
                                               height: 70,
                                               color: isDark ? const Color(0xFF0F1524) : const Color(0xFFF1F5F9),
+                                            ),
+                                            errorWidget: (_, __, ___) => Container(
+                                              width: 70,
+                                              height: 70,
+                                              color: isDark ? const Color(0xFF161E33) : const Color(0xFFF1F5F9),
+                                              child: Icon(Icons.broken_image_outlined, color: primaryColor),
                                             ),
                                           )
                                         : Container(
@@ -651,6 +709,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                             ),
                           );
                         },
+                      ),
                       ),
           ),
         ],

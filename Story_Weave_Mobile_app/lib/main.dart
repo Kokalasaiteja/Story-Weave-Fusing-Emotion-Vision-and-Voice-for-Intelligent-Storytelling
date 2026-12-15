@@ -19,7 +19,12 @@ void main() async {
 
 class StoryWeaveApp extends StatefulWidget {
   final bool initialIsDarkMode;
-  const StoryWeaveApp({super.key, this.initialIsDarkMode = true});
+  final bool runStartupHealthCheck;
+  const StoryWeaveApp({
+    super.key,
+    this.initialIsDarkMode = true,
+    this.runStartupHealthCheck = true,
+  });
 
   @override
   State<StoryWeaveApp> createState() => _StoryWeaveAppState();
@@ -68,6 +73,7 @@ class _StoryWeaveAppState extends State<StoryWeaveApp> {
       home: HomeScreen(
         isDarkMode: _isDarkMode,
         onToggleTheme: _toggleTheme,
+        runStartupHealthCheck: widget.runStartupHealthCheck,
       ),
     );
   }

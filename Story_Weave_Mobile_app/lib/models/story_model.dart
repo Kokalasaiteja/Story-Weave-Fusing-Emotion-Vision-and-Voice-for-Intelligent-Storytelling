@@ -10,6 +10,8 @@ class StoryModel {
   final String? imageUrl;
   final String? audioUrl;
   final DateTime createdAt;
+  final DateTime updatedAt;
+  final String source;
 
   StoryModel({
     required this.id,
@@ -21,7 +23,10 @@ class StoryModel {
     this.imageUrl,
     this.audioUrl,
     DateTime? createdAt,
-  }) : createdAt = createdAt ?? DateTime.now();
+    DateTime? updatedAt,
+    this.source = 'mobile',
+  })  : createdAt = createdAt ?? DateTime.now(),
+        updatedAt = updatedAt ?? createdAt ?? DateTime.now();
 
   Map<String, dynamic> toMap() {
     return {
@@ -34,22 +39,52 @@ class StoryModel {
       'imageUrl': imageUrl,
       'audioUrl': audioUrl,
       'createdAt': createdAt.toIso8601String(),
+      'updatedAt': updatedAt.toIso8601String(),
+      'source': source,
+    };
+  }
+
+  /// Snake-case payload compatible with Story_Weave_Web FastAPI & saved_stories.json.
+  Map<String, dynamic> toServerMap() {
+    return {
+      'id': id,
+      'title': title,
+      'genre': genre,
+      'concept': concept,
+      'story': storyText,
+      'visual_prompt': visualPrompt ?? '',
+      'image_url': imageUrl,
+      'audio_url': audioUrl,
+      'created_at': createdAt.toIso8601String(),
+      'updated_at': updatedAt.toIso8601String(),
+      'source': source,
     };
   }
 
   factory StoryModel.fromMap(Map<String, dynamic> map) {
+    final rawCreated = map['created_at'] ?? map['createdAt'];
+    final parsedCreated = rawCreated != null
+        ? DateTime.tryParse(rawCreated.toString().replaceFirst(' ', 'T')) ??
+            DateTime.now()
+        : DateTime.now();
+    final rawUpdated = map['updated_at'] ?? map['updatedAt'];
+    final parsedUpdated = rawUpdated != null
+        ? DateTime.tryParse(rawUpdated.toString().replaceFirst(' ', 'T')) ??
+            parsedCreated
+        : parsedCreated;
+
     return StoryModel(
-      id: map['id'] ?? DateTime.now().millisecondsSinceEpoch.toString(),
-      title: map['title'] ?? 'Untitled Story',
-      genre: map['genre'] ?? 'Science',
-      concept: map['concept'] ?? '',
-      storyText: map['story'] ?? map['storyText'] ?? '',
-      visualPrompt: map['visual_prompt'] ?? map['visualPrompt'],
-      imageUrl: map['image_url'] ?? map['imageUrl'],
-      audioUrl: map['audio_url'] ?? map['audioUrl'],
-      createdAt: map['createdAt'] != null
-          ? DateTime.tryParse(map['createdAt']) ?? DateTime.now()
-          : DateTime.now(),
+      id: (map['id'] ?? DateTime.now().millisecondsSinceEpoch).toString(),
+      title: (map['title'] ?? 'Untitled Story').toString(),
+      genre: (map['genre'] ?? 'Science').toString(),
+      concept: (map['concept'] ?? '').toString(),
+      storyText: (map['story'] ?? map['storyText'] ?? '').toString(),
+      visualPrompt: (map['visual_prompt'] ?? map['visualPrompt'])?.toString(),
+      imageUrl: (map['image_url'] ?? map['imageUrl'])?.toString(),
+      audioUrl: (map['audio_url'] ?? map['audioUrl'])?.toString(),
+      createdAt: parsedCreated,
+      updatedAt: parsedUpdated,
+      source: (map['source'] ?? 'mobile').toString(),
     );
   }
 
@@ -68,6 +103,8 @@ class StoryModel {
     String? imageUrl,
     String? audioUrl,
     DateTime? createdAt,
+    DateTime? updatedAt,
+    String? source,
   }) {
     return StoryModel(
       id: id ?? this.id,
@@ -79,6 +116,8 @@ class StoryModel {
       imageUrl: imageUrl ?? this.imageUrl,
       audioUrl: audioUrl ?? this.audioUrl,
       createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+      source: source ?? this.source,
     );
   }
 }

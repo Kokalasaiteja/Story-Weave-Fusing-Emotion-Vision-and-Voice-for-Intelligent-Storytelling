@@ -110,6 +110,10 @@ class _DayNightPainter extends CustomPainter {
 
     canvas.drawRRect(rrect, bgPaint);
 
+    final scaleX = size.width / 68.0;
+    final scaleY = size.height / 36.0;
+    final scale = (scaleX + scaleY) / 2.0;
+
     // 2. Stars (Visible in Night, t -> 1)
     if (t > 0.05) {
       final starOpacity = ((t - 0.2) / 0.8).clamp(0.0, 1.0);
@@ -118,40 +122,41 @@ class _DayNightPainter extends CustomPainter {
 
       // Star positions on the right side of the switch
       final rightCenter = size.width * 0.65;
-      _draw4PointStar(canvas, Offset(rightCenter + 4, size.height * 0.30), 3.2, starPaint);
-      _draw4PointStar(canvas, Offset(rightCenter + 14, size.height * 0.65), 2.4, starPaint);
-      _draw4PointStar(canvas, Offset(rightCenter - 8, size.height * 0.70), 2.0, smallStarPaint);
+      _draw4PointStar(canvas, Offset(rightCenter + 4 * scaleX, size.height * 0.30), 3.2 * scale, starPaint);
+      _draw4PointStar(canvas, Offset(rightCenter + 14 * scaleX, size.height * 0.65), 2.4 * scale, starPaint);
+      _draw4PointStar(canvas, Offset(rightCenter - 8 * scaleX, size.height * 0.70), 2.0 * scale, smallStarPaint);
 
       // Tiny twinkle dots
-      canvas.drawCircle(Offset(rightCenter + 12, size.height * 0.25), 1.0, starPaint);
-      canvas.drawCircle(Offset(rightCenter - 4, size.height * 0.40), 1.1, starPaint);
-      canvas.drawCircle(Offset(rightCenter + 3, size.height * 0.80), 0.9, starPaint);
+      canvas.drawCircle(Offset(rightCenter + 12 * scaleX, size.height * 0.25), 1.0 * scale, starPaint);
+      canvas.drawCircle(Offset(rightCenter - 4 * scaleX, size.height * 0.40), 1.1 * scale, starPaint);
+      canvas.drawCircle(Offset(rightCenter + 3 * scaleX, size.height * 0.80), 0.9 * scale, starPaint);
     }
 
     // 3. Clouds (Visible in Day, t -> 0)
     if (t < 0.95) {
       final dayProgress = (1.0 - t).clamp(0.0, 1.0);
       final cloudOpacity = ((dayProgress - 0.15) / 0.85).clamp(0.0, 1.0);
-      final cloudYOffset = t * 14.0; // Clouds sink down when night arrives
+      final cloudYOffset = t * 14.0 * scaleY; // Clouds sink down when night arrives
 
       // Back puffy cloud
       final backCloudPaint = Paint()..color = Colors.white.withValues(alpha: cloudOpacity * 0.4);
-      canvas.drawCircle(Offset(size.width * 0.22, size.height * 0.72 + cloudYOffset), 12, backCloudPaint);
-      canvas.drawCircle(Offset(size.width * 0.36, size.height * 0.78 + cloudYOffset), 10, backCloudPaint);
+      canvas.drawCircle(Offset(size.width * 0.22, size.height * 0.72 + cloudYOffset), 12 * scale, backCloudPaint);
+      canvas.drawCircle(Offset(size.width * 0.36, size.height * 0.78 + cloudYOffset), 10 * scale, backCloudPaint);
 
       // Front puffy cloud
       final frontCloudPaint = Paint()..color = Colors.white.withValues(alpha: cloudOpacity * 0.9);
-      canvas.drawCircle(Offset(size.width * 0.14, size.height * 0.82 + cloudYOffset), 10, frontCloudPaint);
-      canvas.drawCircle(Offset(size.width * 0.28, size.height * 0.76 + cloudYOffset), 13, frontCloudPaint);
-      canvas.drawCircle(Offset(size.width * 0.42, size.height * 0.86 + cloudYOffset), 9, frontCloudPaint);
+      canvas.drawCircle(Offset(size.width * 0.14, size.height * 0.82 + cloudYOffset), 10 * scale, frontCloudPaint);
+      canvas.drawCircle(Offset(size.width * 0.28, size.height * 0.76 + cloudYOffset), 13 * scale, frontCloudPaint);
+      canvas.drawCircle(Offset(size.width * 0.42, size.height * 0.86 + cloudYOffset), 9 * scale, frontCloudPaint);
     }
 
     // 4. Knob Position
     // Night: Knob on left (t = 1)
     // Day: Knob on right (t = 0)
-    final knobRadius = (size.height - 8) / 2;
-    final minX = 4 + knobRadius;
-    final maxX = size.width - 4 - knobRadius;
+    final margin = 4.0 * scaleY;
+    final knobRadius = (size.height - margin * 2) / 2;
+    final minX = margin + knobRadius;
+    final maxX = size.width - margin - knobRadius;
     final knobX = maxX - t * (maxX - minX);
     final knobCenter = Offset(knobX, size.height / 2);
 
@@ -200,10 +205,10 @@ class _DayNightPainter extends CustomPainter {
         ..color = const Color(0xFF94A3B8).withValues(alpha: craterOpacity * 0.45)
         ..style = PaintingStyle.fill;
 
-      // 3 subtle round craters
-      canvas.drawCircle(knobCenter + const Offset(-3.5, -3.0), knobRadius * 0.22, craterPaint);
-      canvas.drawCircle(knobCenter + const Offset(2.5, 2.5), knobRadius * 0.28, craterPaint);
-      canvas.drawCircle(knobCenter + const Offset(-2.0, 4.0), knobRadius * 0.16, craterPaint);
+      // 3 subtle round craters scaled proportionally
+      canvas.drawCircle(knobCenter + Offset(-3.5 * scale, -3.0 * scale), knobRadius * 0.22, craterPaint);
+      canvas.drawCircle(knobCenter + Offset(2.5 * scale, 2.5 * scale), knobRadius * 0.28, craterPaint);
+      canvas.drawCircle(knobCenter + Offset(-2.0 * scale, 4.0 * scale), knobRadius * 0.16, craterPaint);
     }
 
     // 9. Capsule Outer Border

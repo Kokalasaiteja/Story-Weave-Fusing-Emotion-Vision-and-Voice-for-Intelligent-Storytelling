@@ -1,32 +1,62 @@
 import streamlit as st
 import requests
-from gtts import gTTS
 from PIL import Image
 from io import BytesIO
-import urllib.parse
-import hashlib
 import json
 import time
 import os
 import base64
-from pathlib import Path
 import streamlit.components.v1 as components
+
+from story_store import (
+    MEDIA_DIR,
+    STATIC_DIR,
+    build_pollinations_url,
+    build_story_prompt,
+    call_gemini_text,
+    delete_saved_stories,
+    delete_saved_story,
+    extract_visual_prompt_simple,
+    generate_dynamic_fallback_story,
+    load_saved_stories,
+    resolve_gemini_key,
+    set_runtime_secrets,
+    synthesize_audio_file,
+    upsert_story,
+)
 
 # --------------------------------------------------
 # PATH CONFIG
 # --------------------------------------------------
-BASE_DIR = Path(__file__).resolve().parent
-MEDIA_DIR = BASE_DIR / "media"
-STATIC_DIR = BASE_DIR / "static"
-DATA_DIR = BASE_DIR / "data"
-
-MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-STATIC_DIR.mkdir(parents=True, exist_ok=True)
-DATA_DIR.mkdir(parents=True, exist_ok=True)
-
 FAVICON_PATH = STATIC_DIR / "favicon.png"
 LOGO_PATH = STATIC_DIR / "logo.png"
-STORIES_FILE = DATA_DIR / "saved_stories.json"
+
+@st.cache_data(show_spinner=False)
+def read_binary_cached(file_path_str: str, mtime: float = 0.0) -> bytes:
+    with open(file_path_str, "rb") as f:
+        return f.read()
+
+
+def get_apk_size_label(apk_path) -> str:
+    if apk_path.exists():
+        return f"{apk_path.stat().st_size / 1_000_000:.1f} MB"
+    return "0.0 MB"
+
+
+def get_app_version_display() -> str:
+    manifest = MEDIA_DIR / "app_version.json"
+    if manifest.exists():
+        try:
+            with open(manifest, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("version_display"):
+                return str(data["version_display"])
+        except Exception:
+            pass
+    return "v1.0.0"
+
+
+APP_VERSION_DISPLAY = get_app_version_display()
 
 # --------------------------------------------------
 # CUSTOM VECTOR DAY / NIGHT SWITCH ART (EXACT MATCH WITH MOBILE DAYNIGHTSWITCH)
@@ -97,106 +127,6 @@ if LOGO_PATH.exists():
         LOGO_B64 = base64.b64encode(f_logo.read()).decode("utf-8")
 
 # --------------------------------------------------
-# PERSISTENT STORIES STORAGE (JSON DATABASE)
-# --------------------------------------------------
-DEFAULT_STORIES = [
-    {
-        "id": "story_rbc_wbc",
-        "title": "RBC and WBC: Defenders of the Pulse",
-        "genre": "Science",
-        "concept": "Explain how red and white blood cells protect the human body in an engaging story.",
-        "story": """Title:
-RBC and WBC: Defenders of the Pulse
-
-Genre:
-Science
-
-Concept:
-How red and white blood cells protect the human body with courage and harmony.
-
-Characters:
-1. Ruby: A swift crimson voyager transporting life-giving oxygen.
-2. Warren: A brave immune sentinel shielding the bloodstream.
-
-Introduction:
-Deep within the warm rivers of the human bloodstream, billions of tiny sentinels journeyed without pause. Among them, Ruby spun gracefully through the glowing arteries.
-
-Story:
-With each heartbeat, Ruby carried her golden cargo of oxygen to thirsty tissue cells. Suddenly, an alarm echoed across the vascular banks—dust microbes had slipped through a surface scratch! Ruby paused in alarm, but Warren stepped forward with calm resolve, expanding his luminous white pseudopods. With steady courage, Warren engulfed the invaders, neutralizing the threat into harmless mist. Ruby smiled warmly, delivering healing oxygen to repair the boundary. Together, hand in hand, the red voyager and white defender kept the rhythm of life beating strong.
-
-Conclusion:
-United by duty and harmony, the microscopic heroes returned to their ceaseless patrol, proud protectors of the human pulse.""",
-        "visual_prompt": "Cinematic digital painting of a glowing red blood cell and white blood cell defender floating in bioluminescent fluid, 8k resolution, volumetric lighting.",
-        "image_url": "https://image.pollinations.ai/prompt/Cinematic%20digital%20painting%20of%20a%20glowing%20red%20blood%20cell%20and%20white%20blood%20cell%20defender%20bioluminescent%208k?width=512&height=512&seed=42",
-        "created_at": "2026-10-21 17:30"
-    },
-    {
-        "id": "story_clockwork",
-        "title": "The Clockwork Forest",
-        "genre": "Fantasy",
-        "concept": "A young tinkerer discovers trees made of brass and amber that chime in the morning breeze.",
-        "story": """Title:
-The Clockwork Forest
-
-Genre:
-Fantasy
-
-Concept:
-A harmony between mechanical artistry and living ancient nature.
-
-Characters:
-1. Lyra: An inventive apprentice with a golden pocket wrench.
-2. Gideon: A gentle amber-eyed brass owl who reads the winds.
-
-Introduction:
-At the edge of the Whispering Ridge, the leaves did not rustle; they chimed. Lyra held her breath as she stepped beneath the brass boughs of the Clockwork Forest.
-
-Story:
-Every branch was spun from polished bronze and warm copper, linked by smooth emerald gears that turned in rhythm with the subterranean waterfalls. High on a silver willow, Gideon the owl clicked his beak and fluttered down. 'The sunspring is overwound,' Gideon hooted with melodic resonance. Lyra stepped forward, spotting a trapped crystal pebble between the master gear teeth. Gently aligning her golden wrench, she eased the gear into free rotation. A luminous beam of sunlight struck the grove, setting thousands of brass leaves chiming in joyous symphony.
-
-Conclusion:
-With gears spinning in peaceful balance, Lyra knew that magic and machinery could live as one heart.""",
-        "visual_prompt": "Enchanted forest with brass and copper mechanical trees, glowing amber leaves, clockwork owl, cinematic 8k render, soft ethereal lighting.",
-        "image_url": "https://image.pollinations.ai/prompt/Enchanted%20forest%20with%20brass%20mechanical%20trees%20glowing%20amber%20leaves%20clockwork%20owl%20cinematic%208k?width=512&height=512&seed=88",
-        "created_at": "2026-10-21 17:32"
-    }
-]
-
-def load_saved_stories():
-    if not STORIES_FILE.exists():
-        save_all_stories(DEFAULT_STORIES)
-        return DEFAULT_STORIES
-    try:
-        with open(STORIES_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return DEFAULT_STORIES
-
-def save_all_stories(stories_list):
-    try:
-        with open(STORIES_FILE, "w", encoding="utf-8") as f:
-            json.dump(stories_list, f, indent=2)
-    except Exception:
-        pass
-
-def add_saved_story(story_dict):
-    stories = load_saved_stories()
-    stories = [s for s in stories if s.get("id") != story_dict.get("id")]
-    stories.insert(0, story_dict)
-    save_all_stories(stories)
-
-def delete_saved_story(story_id):
-    stories = load_saved_stories()
-    stories = [s for s in stories if s.get("id") != story_id]
-    save_all_stories(stories)
-
-def delete_saved_stories(story_ids):
-    stories = load_saved_stories()
-    ids_set = set(story_ids)
-    stories = [s for s in stories if s.get("id") not in ids_set]
-    save_all_stories(stories)
-
-# --------------------------------------------------
 # PAGE CONFIG
 # --------------------------------------------------
 st.set_page_config(
@@ -219,34 +149,34 @@ if "image" not in st.session_state:
     st.session_state.image = None
 if "visual_prompt" not in st.session_state:
     st.session_state.visual_prompt = ""
+if "image_url" not in st.session_state:
+    st.session_state.image_url = ""
 if "audio_path" not in st.session_state:
     st.session_state.audio_path = None
-if "current_title" not in st.session_state:
-    st.session_state.current_title = ""
-if "current_desc" not in st.session_state:
-    st.session_state.current_desc = ""
+if "current_story_id" not in st.session_state:
+    st.session_state.current_story_id = None
+if "generated_title" not in st.session_state:
+    st.session_state.generated_title = ""
+if "generated_genre" not in st.session_state:
+    st.session_state.generated_genre = "Science"
+if "generated_used_fallback" not in st.session_state:
+    st.session_state.generated_used_fallback = False
+if "generated_fallback_reason" not in st.session_state:
+    st.session_state.generated_fallback_reason = ""
+if "input_title" not in st.session_state:
+    st.session_state.input_title = ""
+if "input_genre" not in st.session_state:
+    st.session_state.input_genre = "Science"
+if "input_desc" not in st.session_state:
+    st.session_state.input_desc = ""
 if "selected_story_ids" not in st.session_state:
     st.session_state.selected_story_ids = set()
 
 # --------------------------------------------------
 # SECRETS / GEMINI CONFIG
 # --------------------------------------------------
-gemini_key = None
-try:
-    if hasattr(st, "secrets") and "GEMINI_API_KEY" in st.secrets:
-        gemini_key = st.secrets["GEMINI_API_KEY"]
-except Exception:
-    pass
-
-if not gemini_key:
-    gemini_key = os.environ.get("GEMINI_API_KEY")
-
-try:
-    import google.generativeai as genai
-    from google.api_core.exceptions import ResourceExhausted
-    HAVE_GEMINI_LIB = True
-except ImportError:
-    HAVE_GEMINI_LIB = False
+set_runtime_secrets(getattr(st, "secrets", None))
+gemini_key = resolve_gemini_key(streamlit_secrets=getattr(st, "secrets", None))
 
 # --------------------------------------------------
 # DYNAMIC THEME STYLING (DARK & LIGHT MODE)
@@ -771,7 +701,8 @@ button[kind="secondary"]:hover {{
 }}
 
 /* Checkbox Column Alignment with Story Expander Card */
-div[data-testid="column"]:has([data-testid="stCheckbox"]) {{
+div[data-testid="column"]:has([data-testid="stCheckbox"]),
+div[data-testid="stColumn"]:has([data-testid="stCheckbox"]) {{
     display: flex !important;
     align-items: flex-start !important;
     justify-content: center !important;
@@ -871,24 +802,29 @@ div[data-baseweb="checkbox"] > span svg {{
 }}
 
 /* Straight Header and Nav Alignment */
-div[data-testid="column"]:has(.brand-title) {{
+div[data-testid="column"]:has(.brand-title),
+div[data-testid="stColumn"]:has(.brand-title) {{
     display: flex !important;
     align-items: center !important;
 }}
-div[data-testid="column"]:has(.st-key-btn_top_weave) {{
+div[data-testid="column"]:has(.st-key-btn_top_weave),
+div[data-testid="stColumn"]:has(.st-key-btn_top_weave) {{
     display: flex !important;
     align-items: center !important;
 }}
-div[data-testid="column"]:has(.brand-subtitle) {{
+div[data-testid="column"]:has(.brand-subtitle),
+div[data-testid="stColumn"]:has(.brand-subtitle) {{
     display: flex !important;
     align-items: center !important;
 }}
-div[data-testid="column"]:has(.st-key-btn_top_theme) {{
+div[data-testid="column"]:has(.st-key-btn_top_theme),
+div[data-testid="stColumn"]:has(.st-key-btn_top_theme) {{
     display: flex !important;
     align-items: center !important;
     justify-content: flex-end !important;
 }}
-div[data-testid="column"]:has(.st-key-btn_top_theme) > div {{
+div[data-testid="column"]:has(.st-key-btn_top_theme) > div,
+div[data-testid="stColumn"]:has(.st-key-btn_top_theme) > div {{
     display: flex !important;
     justify-content: flex-end !important;
     width: 100% !important;
@@ -1089,7 +1025,8 @@ section[data-testid="stSidebar"][aria-expanded="false"] .sidebar-fixed-footer,
 }}
 
 /* Perfectly parallel alignment for Library story item checkbox & expander header */
-div[data-testid="column"]:has(div[class*="st-key-chk_story_"]) {{
+div[data-testid="column"]:has(div[class*="st-key-chk_story_"]),
+div[data-testid="stColumn"]:has(div[class*="st-key-chk_story_"]) {{
     display: flex !important;
     align-items: flex-start !important;
     justify-content: center !important;
@@ -1207,7 +1144,6 @@ html, body, .stApp, [data-testid="stAppViewContainer"], section[data-testid="stM
 /* Push footer block to bottom, placing all remaining vertical space ABOVE the APK download section */
 div[data-testid="stVerticalBlock"] > div:has(.st-key-footer_block),
 div[data-testid="stVerticalBlock"] > div:has(.footer-container),
-div[data-testid="stVerticalBlock"] > div:has(#-download-story-weave-android-mobile-app),
 .st-key-footer_block,
 div[class*="st-key-footer_block"] {{
     margin-top: auto !important;
@@ -1355,8 +1291,36 @@ footer, [data-testid="stFooter"] {{
     }}
 }}
 
-/* Mobile & Touch Devices (<= 768px): Match Image 2 Drawer, Hide Desktop Sidebar, Fix Checkbox */
+/* Mobile & Touch Devices (<= 768px): Match Image 2 Drawer, Hide Desktop Sidebar, Reliable Touch Targets */
 @media (max-width: 768px) {{
+    /* Responsive Sidebar Width so 320px-412px phones never overflow or block clicks */
+    section[data-testid="stSidebar"] {{
+        min-width: 0 !important;
+        width: min(86vw, 320px) !important;
+        max-width: 86vw !important;
+    }}
+
+    /* Ensure all interactive buttons, links & touch controls meet 44px minimum touch target */
+    .stApp button,
+    .stApp [role="button"],
+    .stApp a.btn-contact-linkedin,
+    .stApp a.btn-contact-email,
+    .stDownloadButton button,
+    .stLinkButton a {{
+        min-height: 44px !important;
+        touch-action: manipulation !important;
+        -webkit-tap-highlight-color: transparent !important;
+        cursor: pointer !important;
+    }}
+
+    div[data-testid="stExpander"] summary,
+    div[data-testid="stExpander"] details summary {{
+        min-height: 48px !important;
+        padding: 12px 14px !important;
+        touch-action: manipulation !important;
+        cursor: pointer !important;
+    }}
+
     /* Hide Desktop Sidebar */
     .st-key-desktop_sidebar_box,
     .st-key-desktop_sidebar_box * {{
@@ -1616,13 +1580,17 @@ footer, [data-testid="stFooter"] {{
         transform: translateY(-2px) !important;
     }}
 
-    /* Requirement 4: Top Navigation Buttons Disappear on Mobile */
+    /* Requirement 4: Top Navigation Buttons Disappear on Mobile (support both column & stColumn) */
     .st-key-btn_top_weave,
     .st-key-btn_top_lib,
     .st-key-btn_top_abt,
     div[data-testid="column"]:has(.st-key-btn_top_weave),
     div[data-testid="column"]:has(.st-key-btn_top_lib),
-    div[data-testid="column"]:has(.st-key-btn_top_abt) {{
+    div[data-testid="column"]:has(.st-key-btn_top_abt),
+    div[data-testid="stColumn"]:has(.st-key-btn_top_weave),
+    div[data-testid="stColumn"]:has(.st-key-btn_top_lib),
+    div[data-testid="stColumn"]:has(.st-key-btn_top_abt),
+    div[data-testid="stHorizontalBlock"]:has(.st-key-btn_top_weave) > div:last-child {{
         display: none !important;
         visibility: hidden !important;
         height: 0 !important;
@@ -1631,34 +1599,57 @@ footer, [data-testid="stFooter"] {{
         pointer-events: none !important;
     }}
 
-    /* Top Header Mobile Brand & Switch Alignment */
+    /* Top Header Mobile Brand & Switch Alignment (clean flex row, never absolute-overlapped) */
     .brand-title {{
         font-size: 1.65rem !important;
         line-height: 1.2 !important;
     }}
 
     .brand-subtitle {{
-        font-size: 0.82rem !important;
-        line-height: 1.3 !important;
-        padding-right: 76px !important;
+        font-size: 0.84rem !important;
+        line-height: 1.35 !important;
+        padding-right: 4px !important;
     }}
 
-    div[data-testid="column"]:has(.st-key-btn_top_theme) {{
-        position: absolute !important;
-        top: 14px !important;
-        right: 14px !important;
+    div[data-testid="stHorizontalBlock"]:has(.st-key-btn_top_theme) {{
+        display: flex !important;
+        flex-direction: row !important;
+        flex-wrap: nowrap !important;
+        align-items: center !important;
+        justify-content: space-between !important;
+        gap: 10px !important;
+    }}
+
+    div[data-testid="stHorizontalBlock"]:has(.st-key-btn_top_theme) > div:first-child {{
+        flex: 1 1 auto !important;
+        min-width: 0 !important;
         width: auto !important;
-        z-index: 9999 !important;
+    }}
+
+    div[data-testid="stHorizontalBlock"]:has(.st-key-btn_top_theme) > div:last-child,
+    div[data-testid="column"]:has(.st-key-btn_top_theme),
+    div[data-testid="stColumn"]:has(.st-key-btn_top_theme) {{
+        flex: 0 0 74px !important;
+        width: 74px !important;
+        min-width: 74px !important;
+        max-width: 74px !important;
+        position: relative !important;
+        top: auto !important;
+        right: auto !important;
+        z-index: 10 !important;
+        display: flex !important;
+        justify-content: flex-end !important;
+        align-items: center !important;
     }}
 
     .block-container {{
-        padding-top: 1rem !important;
+        padding-top: 1.25rem !important;
         padding-left: 0.85rem !important;
         padding-right: 0.85rem !important;
         padding-bottom: 2rem !important;
     }}
 
-    /* Requirement 3: Smooth Checkbox Clicking on Mobile with Perfect Alignment */
+    /* Requirement 3: Smooth Checkbox Clicking on Mobile with 44x44 Touch Target */
     div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-chk_story_"]) {{
         display: flex !important;
         flex-direction: row !important;
@@ -1673,37 +1664,37 @@ footer, [data-testid="stFooter"] {{
     div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-chk_story_"]) > div:first-child,
     div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-chk_story_"]) > div[data-testid="column"]:first-child,
     div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-chk_story_"]) > div[data-testid="stColumn"]:first-child {{
-        flex: 0 0 38px !important;
-        min-width: 38px !important;
-        width: 38px !important;
-        max-width: 38px !important;
+        flex: 0 0 44px !important;
+        min-width: 44px !important;
+        width: 44px !important;
+        max-width: 44px !important;
         display: flex !important;
         align-items: flex-start !important;
         justify-content: center !important;
-        padding-top: 8px !important;
+        padding-top: 4px !important;
         box-sizing: border-box !important;
     }}
 
     div[class*="st-key-chk_story_"] {{
-        width: 38px !important;
-        height: 38px !important;
-        min-height: 38px !important;
+        width: 44px !important;
+        height: 44px !important;
+        min-height: 44px !important;
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
     }}
 
     div[class*="st-key-chk_story_"] div[data-testid="stCheckbox"] {{
-        width: 38px !important;
-        height: 38px !important;
+        width: 44px !important;
+        height: 44px !important;
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
     }}
 
     div[class*="st-key-chk_story_"] div[data-testid="stCheckbox"] label {{
-        width: 38px !important;
-        height: 38px !important;
+        width: 44px !important;
+        height: 44px !important;
         display: flex !important;
         align-items: center !important;
         justify-content: center !important;
@@ -1717,8 +1708,8 @@ footer, [data-testid="stFooter"] {{
     }}
 
     div[class*="st-key-chk_story_"] div[data-testid="stCheckbox"] input[type="checkbox"] {{
-        width: 100% !important;
-        height: 100% !important;
+        width: 44px !important;
+        height: 44px !important;
         opacity: 0 !important;
         position: absolute !important;
         top: 0 !important;
@@ -1734,9 +1725,9 @@ footer, [data-testid="stFooter"] {{
     div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-chk_story_"]) > div:last-child,
     div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-chk_story_"]) > div[data-testid="column"]:last-child,
     div[data-testid="stHorizontalBlock"]:has(div[class*="st-key-chk_story_"]) > div[data-testid="stColumn"]:last-child {{
-        flex: 1 1 calc(100% - 46px) !important;
-        width: calc(100% - 46px) !important;
-        max-width: calc(100% - 46px) !important;
+        flex: 1 1 calc(100% - 52px) !important;
+        width: calc(100% - 52px) !important;
+        max-width: calc(100% - 52px) !important;
         min-width: 0 !important;
         box-sizing: border-box !important;
     }}
@@ -1835,38 +1826,25 @@ components.html(f"""
         setTimeout(collapseIfOpen, 350);
     }}
 
-    // Global Click & Touch Listeners: Instantly close sidebar whenever any nav or drawer button is tapped
+    // Only collapse sidebar when tapping top-nav buttons; let Streamlit handle sidebar buttons natively before rerun
     if (!doc._storyWeaveNavAutoCloseAttached) {{
         doc._storyWeaveNavAutoCloseAttached = true;
 
         function handleAutoClose(e) {{
             if (!isSidebarOpen()) return;
-
-            // Never intercept theme toggle or collapse button itself
-            if (e.target.closest('.st-key-btn_mob_theme') || e.target.closest('div[data-testid="stSidebarCollapseButton"]')) {{
-                return;
-            }}
-
-            const clickedInSidebar = e.target.closest('[data-testid="stSidebar"]');
             const clickedTopNav = e.target.closest('.st-key-btn_top_weave, .st-key-btn_top_lib, .st-key-btn_top_abt');
-            const isClickable = e.target.closest('button, a, [role="button"]');
-
-            if (isClickable && (clickedInSidebar || clickedTopNav)) {{
+            if (clickedTopNav) {{
                 setTimeout(collapseIfOpen, 70);
                 setTimeout(collapseIfOpen, 220);
             }}
         }}
 
         doc.addEventListener('click', handleAutoClose, true);
-        doc.addEventListener('touchend', handleAutoClose, true);
     }}
 
     function attachNavListeners() {{
         const selectors = [
-            '.st-key-btn_top_weave button', '.st-key-btn_top_lib button', '.st-key-btn_top_abt button',
-            '.st-key-btn_mob_weave button', '.st-key-btn_mob_lib button', '.st-key-btn_mob_abt button',
-            '.st-key-btn_mob_preset_rbc button', '.st-key-btn_mob_preset_clock button',
-            '.st-key-btn_mob_apk_dl button'
+            '.st-key-btn_top_weave button', '.st-key-btn_top_lib button', '.st-key-btn_top_abt button'
         ];
         selectors.forEach(function(sel) {{
             const btn = doc.querySelector(sel);
@@ -1998,7 +1976,6 @@ with st.sidebar:
         with c_mob_th_btn:
             if st.button(" ", key="btn_mob_theme"):
                 st.session_state.theme = "light" if is_dark else "dark"
-                time.sleep(0.3)
                 st.rerun()
 
         # Mobile Quick Presets (Matches User Reference Image)
@@ -2010,15 +1987,17 @@ with st.sidebar:
         c_mob_p1, c_mob_p2 = st.columns(2)
         with c_mob_p1:
             if st.button("🩸 RBC & WBC", key="btn_mob_preset_rbc", use_container_width=True):
-                st.session_state.current_title = "RBC and WBC: Defenders of the Pulse"
-                st.session_state.current_desc = "Explain how red and white blood cells protect the human body in an engaging story."
+                st.session_state.input_title = "RBC and WBC: Defenders of the Pulse"
+                st.session_state.input_genre = "Science"
+                st.session_state.input_desc = "Explain how red and white blood cells protect the human body in an engaging story."
                 st.session_state.current_nav = "Weave"
                 st.session_state.close_sidebar_now = True
                 st.rerun()
         with c_mob_p2:
             if st.button("🌲 Clockwork", key="btn_mob_preset_clock", use_container_width=True):
-                st.session_state.current_title = "The Clockwork Forest"
-                st.session_state.current_desc = "A young tinkerer discovers trees made of brass and amber that chime in the morning breeze."
+                st.session_state.input_title = "The Clockwork Forest"
+                st.session_state.input_genre = "Fantasy"
+                st.session_state.input_desc = "A young tinkerer discovers trees made of brass and amber that chime in the morning breeze."
                 st.session_state.current_nav = "Weave"
                 st.session_state.close_sidebar_now = True
                 st.rerun()
@@ -2030,27 +2009,27 @@ with st.sidebar:
         """, unsafe_allow_html=True)
 
         apk_v8_file = MEDIA_DIR / "app-arm64-v8a-release.apk"
+        v8_size = get_apk_size_label(apk_v8_file)
         if apk_v8_file.exists():
-            with open(apk_v8_file, "rb") as f_v8:
-                st.download_button(
-                    label="📱 Download Latest APK (v8a • 35.6 MB)",
-                    data=f_v8.read(),
-                    file_name="StoryWeave-arm64-v8a-release.apk",
-                    mime="application/vnd.android.package-archive",
-                    use_container_width=True,
-                    key="btn_mob_apk_dl",
-                    help="Download the latest v8a Android release APK (35.6 MB)"
-                )
+            st.download_button(
+                label=f"📱 Download Latest APK (v8a • {v8_size})",
+                data=read_binary_cached(str(apk_v8_file), apk_v8_file.stat().st_mtime),
+                file_name="StoryWeave-arm64-v8a-release.apk",
+                mime="application/vnd.android.package-archive",
+                use_container_width=True,
+                key="btn_mob_apk_dl",
+                help=f"Download the latest v8a Android release APK ({APP_VERSION_DISPLAY} • {v8_size})"
+            )
         else:
             st.link_button(
-                "📱 Download Latest APK (v8a • 35.6 MB)",
+                f"📱 Download Latest APK ({APP_VERSION_DISPLAY})",
                 "https://github.com/Kokalasaiteja/Story-Weave-Fusing-Emotion-Vision-and-Voice-for-Intelligent-Storytelling/releases",
                 use_container_width=True
             )
 
-        st.markdown("""
+        st.markdown(f"""
         <div class="mobile-drawer-footer">
-            <div class="mob-foot-title">Story Weave v1.0.0</div>
+            <div class="mob-foot-title">Story Weave {APP_VERSION_DISPLAY}</div>
             <div class="mob-foot-sub">Developed by Kokala Sai Teja</div>
         </div>
         """, unsafe_allow_html=True)
@@ -2059,7 +2038,8 @@ with st.sidebar:
     # DESKTOP / LAPTOP SIDEBAR VIEW (UNTOUCHED CURRENT UI/UX WITH 1-LINE SPACING)
     # --------------------------------------------------
     with st.container(key="desktop_sidebar_box"):
-        st.image(str(LOGO_PATH) if LOGO_PATH.exists() else "https://via.placeholder.com/150", width=120)
+        if LOGO_PATH.exists():
+            st.image(str(LOGO_PATH), width=120)
         st.markdown("### 📖 Story Weave")
         st.caption("Fusing Emotion, Vision & Voice")
 
@@ -2070,7 +2050,6 @@ with st.sidebar:
         st.markdown('<div class="sidebar-heading-space"></div>', unsafe_allow_html=True)
         if st.button(" ", key="btn_side_theme"):
             st.session_state.theme = "light" if is_dark else "dark"
-            time.sleep(1.0)
             st.rerun()
 
         st.markdown("---")
@@ -2080,13 +2059,15 @@ with st.sidebar:
         st.markdown('<div class="sidebar-heading-space"></div>', unsafe_allow_html=True)
         c1, c2 = st.columns(2)
         if c1.button("🩸 RBC & WBC", key="btn_desk_preset_rbc", use_container_width=True):
-            st.session_state.current_title = "RBC and WBC: Defenders of the Pulse"
-            st.session_state.current_desc = "Explain how red and white blood cells protect the human body in an engaging story."
+            st.session_state.input_title = "RBC and WBC: Defenders of the Pulse"
+            st.session_state.input_genre = "Science"
+            st.session_state.input_desc = "Explain how red and white blood cells protect the human body in an engaging story."
             st.session_state.current_nav = "Weave"
             st.rerun()
         if c2.button("🌲 Clockwork", key="btn_desk_preset_clock", use_container_width=True):
-            st.session_state.current_title = "The Clockwork Forest"
-            st.session_state.current_desc = "A young tinkerer discovers trees made of brass and amber that chime in the morning breeze."
+            st.session_state.input_title = "The Clockwork Forest"
+            st.session_state.input_genre = "Fantasy"
+            st.session_state.input_desc = "A young tinkerer discovers trees made of brass and amber that chime in the morning breeze."
             st.session_state.current_nav = "Weave"
             st.rerun()
         st.markdown("---")
@@ -2095,22 +2076,23 @@ with st.sidebar:
         st.markdown("#### 📱 Android Companion")
         st.markdown('<div class="sidebar-heading-space"></div>', unsafe_allow_html=True)
         apk_v8_file = MEDIA_DIR / "app-arm64-v8a-release.apk"
+        v8_size = get_apk_size_label(apk_v8_file)
         if apk_v8_file.exists():
-            with open(apk_v8_file, "rb") as f_v8:
-                st.download_button(
-                    label="📱 Download Latest APK (v8a • 35.6 MB)",
-                    data=f_v8.read(),
-                    file_name="StoryWeave-arm64-v8a-release.apk",
-                    mime="application/vnd.android.package-archive",
-                    use_container_width=True,
-                    help="Download the latest v8a Android release APK (35.6 MB)"
-                )
+            st.download_button(
+                label=f"📱 Download Latest APK (v8a • {v8_size})",
+                data=read_binary_cached(str(apk_v8_file), apk_v8_file.stat().st_mtime),
+                file_name="StoryWeave-arm64-v8a-release.apk",
+                mime="application/vnd.android.package-archive",
+                use_container_width=True,
+                key="btn_desk_apk_dl",
+                help=f"Download the latest v8a Android release APK ({APP_VERSION_DISPLAY} • {v8_size})"
+            )
 
         st.markdown("---")
         # Sidebar Footer (Responsive, moves and collapses with navigation)
-        st.markdown("""
+        st.markdown(f"""
         <div class="sidebar-fixed-footer">
-            <div style="font-weight: 700; font-size: 0.85rem; letter-spacing: 0.3px;">Story Weave v1.0.0</div>
+            <div style="font-weight: 700; font-size: 0.85rem; letter-spacing: 0.3px;">Story Weave {APP_VERSION_DISPLAY}</div>
             <div style="font-weight: 500; font-size: 0.78rem; opacity: 0.85; margin-top: 2px;">Developed by Kokala Sai Teja</div>
         </div>
         """, unsafe_allow_html=True)
@@ -2156,7 +2138,6 @@ with c_sub:
 with c_toggle:
     if st.button(" ", key="btn_top_theme"):
         st.session_state.theme = "light" if is_dark else "dark"
-        time.sleep(1.0)
         st.rerun()
 
 # Spacious gap below subtitle row before main interactive cards
@@ -2166,89 +2147,16 @@ st.markdown('<div class="brand-subtitle-spacer" style="margin-bottom: 26px;"></d
 # STORY GENERATION ENGINE
 # --------------------------------------------------
 def safe_generate_story(title, genre, description, key):
-    prompt = f"""
-Write a clear, emotionally engaging story suitable for all ages.
+    prompt = build_story_prompt(title, genre, description)
+    story_text, err = call_gemini_text(prompt, api_key=key, streamlit_secrets=getattr(st, "secrets", None))
+    if story_text:
+        return story_text, False, None
+    return generate_dynamic_fallback_story(title, genre, description), True, err
 
-Rules:
-- Simple vocabulary
-- Short sentences
-- Gentle emotional tone
-- No graphic violence
-- Use at most 5 characters
 
-FORMAT:
-
-Title:
-{title}
-
-Genre:
-{genre}
-
-Concept:
-Rewrite clearly.
-
-Original Concept:
-{description}
-
-Characters:
-1. Name: one short line
-2. Name: one short line
-
-Introduction:
-(4–5 lines)
-
-Story:
-(18–20 lines)
-
-Conclusion:
-(3–4 lines)
-
-Keep under 500 words.
-"""
-    if HAVE_GEMINI_LIB and key:
-        try:
-            genai.configure(api_key=key)
-            model = genai.GenerativeModel("gemini-2.5-flash")
-            for attempt in range(3):
-                try:
-                    res = model.generate_content(prompt)
-                    if res and res.text:
-                        return res.text.strip()
-                except ResourceExhausted:
-                    time.sleep(1.5 * (attempt + 1))
-                except Exception:
-                    pass
-        except Exception:
-            pass
-
-    # High quality fallback matching exact repo template format
-    return f"""Title:
-{title}
-
-Genre:
-{genre}
-
-Concept:
-How courageous champions unite to protect vitality, harmony, and peace.
-
-Original Concept:
-{description}
-
-Characters:
-1. Ruby: Swift crimson voyager carrying life-giving oxygen through the rivers.
-2. Warren: Valiant white blood cell sentinel shielding the boundary.
-
-Introduction:
-Deep within the warm rivers of the human bloodstream, billions of tiny sentinels journeyed without pause. Ruby spun gracefully through the arteries, her crimson coat gleaming with vital energy.
-
-Story:
-With each measured heartbeat, Ruby carried her precious cargo to every eager tissue cell. Suddenly, an alarm echoed across the vascular banks—dust microbes had slipped through a surface scratch! Ruby paused in alarm, but Warren stepped forward with calm resolve, expanding his luminous white pseudopods. With steady courage, Warren encircled the invading bacteria, neutralizing the threat into harmless mist. Ruby smiled warmly, delivering her golden oxygen to repair the boundary. Side by side, the crimson voyager and the valiant sentinel kept the rhythm of life beating strong.
-
-Conclusion:
-United by duty and unwavering harmony, the microscopic defenders returned to their quiet watch, proud guardians of an unending journey."""
-
-def generate_visual_prompt(story_text, title, key):
-    prompt = f"""
+def generate_visual_prompt(story_text, title, genre, key, used_fallback=False):
+    if not used_fallback:
+        prompt = f"""
 Extract ONE clear visual scene from the story.
 
 Rules:
@@ -2260,42 +2168,33 @@ Rules:
 Story:
 {story_text}
 """
-    if HAVE_GEMINI_LIB and key:
-        try:
-            genai.configure(api_key=key)
-            model = genai.GenerativeModel("gemini-2.5-flash")
-            res = model.generate_content(prompt)
-            if res and res.text:
-                return res.text.strip()
-        except Exception:
-            pass
+        visual_scene, _ = call_gemini_text(prompt, api_key=key, streamlit_secrets=getattr(st, "secrets", None))
+        if visual_scene:
+            return visual_scene
 
-    return f"Cinematic digital painting of {title}. Bioluminescent atmosphere, detailed characters, volumetric lighting, 8k render."
+    return extract_visual_prompt_simple(story_text, title, genre)
 
-def generate_image(story_text, title, key):
-    visual_scene = generate_visual_prompt(story_text, title, key)
+
+def generate_image(story_text, title, genre, key, used_fallback=False):
+    visual_scene = generate_visual_prompt(story_text, title, genre, key, used_fallback=used_fallback)
     st.session_state.visual_prompt = visual_scene
-    visual_scene = visual_scene[:200]
-    base_negative = "blurry, low resolution, distorted, extra limbs, text, watermark"
-    prompt = f"High quality detailed illustration. Sharp focus. Scene: {visual_scene}"
-    encoded_prompt = urllib.parse.quote(prompt + " --no " + base_negative)
-    image_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=512&height=512&seed=42"
+    image_url = build_pollinations_url(visual_scene, title)
+    st.session_state.image_url = image_url
 
     try:
         response = requests.get(image_url, timeout=45)
         if response.status_code == 200:
-            return Image.open(BytesIO(response.content))
-    except Exception:
-        pass
-    return None
+            return Image.open(BytesIO(response.content)), None
+        return None, f"Image service returned HTTP {response.status_code}."
+    except Exception as e:
+        return None, str(e)
+
 
 def generate_audio(text):
-    file_hash = hashlib.md5(text.encode()).hexdigest()[:12]
-    audio_path = MEDIA_DIR / f"story_audio_{file_hash}.mp3"
-    if not audio_path.exists():
-        tts = gTTS(text)
-        tts.save(str(audio_path))
-    return str(audio_path)
+    filename, err = synthesize_audio_file(text)
+    if not filename:
+        raise RuntimeError(err or "Voice synthesis failed.")
+    return str(MEDIA_DIR / filename), f"/media/{filename}"
 
 # ==================================================
 # SCREEN 1: WEAVE / STORY CREATOR
@@ -2303,22 +2202,27 @@ def generate_audio(text):
 if st.session_state.current_nav == "Weave":
     # Clean space above Story Title & Genre
     st.markdown("<div style='height: 20px;'></div>", unsafe_allow_html=True)
+    genre_options = ["Science", "Fantasy", "Education", "Mythology", "Sci-Fi", "Drama"]
+    if st.session_state.input_genre not in genre_options:
+        st.session_state.input_genre = "Science"
+
     c_in1, c_in2 = st.columns([3, 1])
     with c_in1:
         story_title = st.text_input(
             "Story Title",
-            value=st.session_state.current_title,
+            key="input_title",
             placeholder="RBC and WBC: Defenders of the Pulse"
         )
     with c_in2:
         genre = st.selectbox(
             "Genre",
-            ["Science", "Fantasy", "Education", "Mythology", "Sci-Fi", "Drama"]
+            genre_options,
+            key="input_genre"
         )
 
     description = st.text_area(
         "Story Description / Concept",
-        value=st.session_state.current_desc,
+        key="input_desc",
         placeholder="Explain how red and white blood cells protect the human body in an engaging story.",
         height=210
     )
@@ -2328,90 +2232,133 @@ if st.session_state.current_nav == "Weave":
         generate_clicked = st.button("✨ Generate Story Weave", key="btn_generate_story", type="primary", use_container_width=True)
 
     if generate_clicked:
-        if not story_title.strip() or not description.strip():
+        clean_title = story_title.strip()
+        clean_desc = description.strip()
+        if not clean_title or not clean_desc:
             st.warning("⚠️ Please provide both a Story Title and a Story Concept.")
         else:
+            st.session_state.audio_path = None
+            st.session_state.image = None
+            st.session_state.image_url = ""
+            st.session_state.visual_prompt = ""
+            st.session_state.generated_title = clean_title
+            st.session_state.generated_genre = genre
+
             with st.spinner("🧠 Weaving your narrative with AI..."):
-                story = safe_generate_story(story_title, genre, description, gemini_key)
+                story, used_fallback, fallback_reason = safe_generate_story(clean_title, genre, clean_desc, gemini_key)
                 st.session_state.story = story
+                st.session_state.generated_used_fallback = used_fallback
+                st.session_state.generated_fallback_reason = fallback_reason or ""
 
             if story:
                 with st.spinner("🎨 Creating cinematic visual illustration..."):
-                    st.session_state.image = generate_image(story, story_title, gemini_key)
-                
-                # Save to persistent JSON library
-                story_id = f"story_{int(time.time())}"
-                add_saved_story({
+                    img, img_err = generate_image(story, clean_title, genre, gemini_key, used_fallback=used_fallback)
+                    st.session_state.image = img
+
+                audio_rel_url = None
+                try:
+                    local_audio_path, audio_rel_url = generate_audio(story)
+                    st.session_state.audio_path = local_audio_path
+                except Exception:
+                    st.session_state.audio_path = None
+
+                now_iso = time.strftime("%Y-%m-%dT%H:%M:%S")
+                story_id = f"story_{int(time.time() * 1000)}"
+                st.session_state.current_story_id = story_id
+                upsert_story({
                     "id": story_id,
-                    "title": story_title,
+                    "title": clean_title,
                     "genre": genre,
-                    "concept": description,
+                    "concept": clean_desc,
                     "story": story,
                     "visual_prompt": st.session_state.visual_prompt,
-                    "image_url": f"https://image.pollinations.ai/prompt/{urllib.parse.quote(st.session_state.visual_prompt[:180])}?width=512&height=512&seed=42",
-                    "created_at": time.strftime("%Y-%m-%d %H:%M")
+                    "image_url": st.session_state.image_url,
+                    "audio_url": audio_rel_url,
+                    "created_at": now_iso,
+                    "updated_at": now_iso,
+                    "source": "web",
                 })
-                st.success("🎉 Story and illustration woven and saved to persistent library!")
+                st.success("🎉 Story woven and synced to shared library!")
+                if used_fallback:
+                    st.info(f"ℹ️ Creative offline mode used ({fallback_reason or 'Gemini API unavailable'}).")
+                if img is None and img_err:
+                    st.warning(f"⚠️ Illustration preview could not load right now ({img_err}). The image link was saved to your Library.")
 
     # Display Results
     if st.session_state.story:
+        display_title = st.session_state.generated_title or story_title or "Story"
+        display_genre = st.session_state.generated_genre or genre
         st.markdown("---")
         c_res_text, c_res_media = st.columns([3, 2])
 
         with c_res_text:
             st.subheader("📜 Generated Narrative")
-            st.markdown(f"**Title:** {story_title} &nbsp;|&nbsp; **Genre:** `{genre}`")
+            st.markdown(f"**Title:** {display_title} &nbsp;|&nbsp; **Genre:** `{display_genre}`")
             st.text_area("Story Output", value=st.session_state.story, height=470, label_visibility="collapsed")
 
             st.markdown("#### 🔊 Audio Narration")
-            if st.button("🎙️ Generate & Play Narration"):
+            if st.button("🎙️ Generate & Play Narration", key="btn_creator_tts"):
                 with st.spinner("Synthesizing narration audio..."):
                     try:
-                        audio_file = generate_audio(st.session_state.story)
+                        audio_file, audio_rel_url = generate_audio(st.session_state.story)
                         st.session_state.audio_path = audio_file
+                        if st.session_state.current_story_id:
+                            for existing in load_saved_stories():
+                                if existing.get("id") == st.session_state.current_story_id:
+                                    existing["audio_url"] = audio_rel_url
+                                    existing["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                                    upsert_story(existing)
+                                    break
                     except Exception as e:
                         st.error(f"Voice synthesis error: {e}")
 
             if st.session_state.audio_path and os.path.exists(st.session_state.audio_path):
                 st.audio(st.session_state.audio_path)
-                with open(st.session_state.audio_path, "rb") as af:
-                    st.download_button(
-                        label="⬇️ Download Narration (.mp3)",
-                        data=af.read(),
-                        file_name="story_narration.mp3",
-                        mime="audio/mp3"
-                    )
+                safe_fname = "".join(c if c.isalnum() or c in (" ", "_", "-") else "_" for c in display_title).strip().replace(" ", "_") or "story"
+                st.download_button(
+                    label="⬇️ Download Narration (.mp3)",
+                    data=read_binary_cached(st.session_state.audio_path),
+                    file_name=f"{safe_fname}_narration.mp3",
+                    mime="audio/mp3",
+                    key="btn_creator_dl_audio",
+                )
 
         with c_res_media:
             st.subheader("🖼 Visual Scene")
-            if st.session_state.image:
-                st.image(st.session_state.image, caption=f"AI Illustration for: {story_title}", use_container_width=True)
+            if st.session_state.image is not None:
+                st.image(st.session_state.image, caption=f"AI Illustration for: {display_title}", use_container_width=True)
+                if st.session_state.visual_prompt:
+                    st.caption(f"**Visual Prompt:** {st.session_state.visual_prompt}")
+            elif st.session_state.image_url:
+                st.image(st.session_state.image_url, caption=f"AI Illustration for: {display_title}", use_container_width=True)
                 if st.session_state.visual_prompt:
                     st.caption(f"**Visual Prompt:** {st.session_state.visual_prompt}")
             else:
                 st.info("Visual render will appear here once generated.")
 
 # ==================================================
-# SCREEN 2: SAVED STORIES LIBRARY (BATCH DELETE & COMPACT SPACING)
+# SCREEN 2: SAVED STORIES LIBRARY (BATCH DELETE & SYNCED STORAGE)
 # ==================================================
 elif st.session_state.current_nav == "Library":
     st.subheader("📚 Saved Stories Library")
-    st.caption("All generated stories are persisted in local JSON storage (`data/saved_stories.json`). They persist across page reloads!")
+    st.caption("All generated stories are persisted in shared JSON storage (`data/saved_stories.json`) and synced with the Mobile App.")
 
     saved_stories = load_saved_stories()
 
-    c_search, c_filter = st.columns([3, 1])
+    c_search, c_filter, c_sync = st.columns([2.6, 1.0, 0.8])
     with c_search:
         search_query = st.text_input("Search Stories", placeholder="Filter by title or concept...", label_visibility="collapsed")
     with c_filter:
         selected_genre = st.selectbox("Genre Filter", ["All", "Science", "Fantasy", "Education", "Mythology", "Sci-Fi", "Drama"], label_visibility="collapsed")
+    with c_sync:
+        if st.button("🔄 Refresh", key="btn_refresh_library", use_container_width=True):
+            st.rerun()
 
     filtered = [
         s for s in saved_stories
         if (search_query.lower() in s.get("title", "").lower() or search_query.lower() in s.get("concept", "").lower())
         and (selected_genre == "All" or s.get("genre") == selected_genre)
     ]
-
 
     if not filtered:
         st.info("No saved stories match your search criteria. Generate one in the Creator!")
@@ -2426,17 +2373,15 @@ elif st.session_state.current_nav == "Library":
             if st.button("◻️ Deselect All" if is_all_selected else " ✅ Select All", key="btn_toggle_select_all", use_container_width=True):
                 if is_all_selected:
                     st.session_state.selected_story_ids.clear()
-                    for s_id_item in all_ids:
-                        st.session_state[f"chk_story_{s_id_item}"] = False
                 else:
                     st.session_state.selected_story_ids.update(all_ids)
-                    for s_id_item in all_ids:
-                        st.session_state[f"chk_story_{s_id_item}"] = True
+                for s_id_item in all_ids:
+                    st.session_state.pop(f"chk_story_{s_id_item}", None)
                 st.rerun()
 
         with c_bulk2:
             if st.button(f"🗑️ Delete Selected ({num_selected})", key="btn_batch_delete", disabled=(num_selected == 0), type="secondary" if num_selected == 0 else "primary", use_container_width=True):
-                delete_saved_stories(st.session_state.selected_story_ids)
+                delete_saved_stories(list(st.session_state.selected_story_ids))
                 for s_id_del in list(st.session_state.selected_story_ids):
                     st.session_state.pop(f"chk_story_{s_id_del}", None)
                 st.session_state.selected_story_ids.clear()
@@ -2456,10 +2401,7 @@ elif st.session_state.current_nav == "Library":
             s_id = item.get("id")
             is_checked = s_id in st.session_state.selected_story_ids
 
-            if f"chk_story_{s_id}" not in st.session_state:
-                st.session_state[f"chk_story_{s_id}"] = is_checked
-
-            c_chk, c_card = st.columns([0.05, 0.95])
+            c_chk, c_card = st.columns([0.08, 0.92])
             with c_chk:
                 new_chk = st.checkbox("Select", value=is_checked, key=f"chk_story_{s_id}", label_visibility="collapsed")
                 if new_chk != is_checked:
@@ -2470,10 +2412,10 @@ elif st.session_state.current_nav == "Library":
                     st.rerun()
 
             with c_card:
-                with st.expander(f"📖 {item.get('title')} ({item.get('genre')}) • {item.get('created_at', '')}"):
+                src_badge = f" • {item.get('source', 'web').capitalize()}" if item.get("source") else ""
+                with st.expander(f"📖 {item.get('title')} ({item.get('genre')}) • {item.get('created_at', '')}{src_badge}"):
                     c_card_text, c_card_img = st.columns([3, 2])
                     with c_card_text:
-                        # Fix Concept Spacing: Clean compact div without large divider gap
                         st.markdown(f"""
                         <div style="margin-bottom: 10px; line-height: 1.5;">
                             <strong style="color: {'#00E5FF' if is_dark else '#0284C7'};">Concept:</strong> 
@@ -2486,23 +2428,24 @@ elif st.session_state.current_nav == "Library":
                         # Audio Playback & Single Delete Option
                         st.markdown("##### 🎙️ Voice Narration Audio")
                         try:
-                            saved_audio_file = generate_audio(item.get("story", ""))
+                            saved_audio_file, _ = generate_audio(item.get("story", ""))
                             if saved_audio_file and os.path.exists(saved_audio_file):
                                 st.audio(saved_audio_file)
                                 c_dl, c_del = st.columns([2, 1])
                                 with c_dl:
-                                    with open(saved_audio_file, "rb") as saf:
-                                        st.download_button(
-                                            label="⬇️ Download Narration (.mp3)",
-                                            data=saf.read(),
-                                            file_name=f"{item.get('title', 'story').replace(' ', '_')}_audio.mp3",
-                                            mime="audio/mp3",
-                                            key=f"dl_saved_{s_id}"
-                                        )
+                                    safe_item_title = "".join(c if c.isalnum() or c in (" ", "_", "-") else "_" for c in item.get("title", "story")).strip().replace(" ", "_") or "story"
+                                    st.download_button(
+                                        label="⬇️ Download Narration (.mp3)",
+                                        data=read_binary_cached(saved_audio_file),
+                                        file_name=f"{safe_item_title}_audio.mp3",
+                                        mime="audio/mp3",
+                                        key=f"dl_saved_{s_id}"
+                                    )
                                 with c_del:
                                     if st.button("🗑️ Delete Story", key=f"btn_single_del_{s_id}", use_container_width=True):
                                         delete_saved_story(s_id)
                                         st.session_state.selected_story_ids.discard(s_id)
+                                        st.session_state.pop(f"chk_story_{s_id}", None)
                                         st.success(f"Deleted '{item.get('title')}'")
                                         st.rerun()
                         except Exception as ea:
@@ -2583,26 +2526,22 @@ with footer_block:
     with col_apk1:
         p1 = MEDIA_DIR / "app-arm64-v8a-release.apk"
         if p1.exists():
-            with open(p1, "rb") as f1:
-                st.download_button("📱 ARM64-v8a (35.6 MB)", f1.read(), "StoryWeave-arm64-v8a.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_v8")
+            st.download_button(f"📱 ARM64-v8a ({get_apk_size_label(p1)})", read_binary_cached(str(p1), p1.stat().st_mtime), "StoryWeave-arm64-v8a.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_v8")
 
     with col_apk2:
         p2 = MEDIA_DIR / "app-armeabi-v7a-release.apk"
         if p2.exists():
-            with open(p2, "rb") as f2:
-                st.download_button("📱 ARMv7a (33.1 MB)", f2.read(), "StoryWeave-armeabi-v7a.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_v7")
+            st.download_button(f"📱 ARMv7a ({get_apk_size_label(p2)})", read_binary_cached(str(p2), p2.stat().st_mtime), "StoryWeave-armeabi-v7a.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_v7")
 
     with col_apk3:
         p3 = MEDIA_DIR / "app-x86_64-release.apk"
         if p3.exists():
-            with open(p3, "rb") as f3:
-                st.download_button("💻 x86_64 (37.1 MB)", f3.read(), "StoryWeave-x86_64.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_x86")
+            st.download_button(f"💻 x86_64 ({get_apk_size_label(p3)})", read_binary_cached(str(p3), p3.stat().st_mtime), "StoryWeave-x86_64.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_x86")
 
     with col_apk4:
         p4 = MEDIA_DIR / "app-release.apk"
         if p4.exists():
-            with open(p4, "rb") as f4:
-                st.download_button("📦 Universal Fat APK (70.5 MB)", f4.read(), "StoryWeave-Universal.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_fat")
+            st.download_button(f"📦 Universal Fat APK ({get_apk_size_label(p4)})", read_binary_cached(str(p4), p4.stat().st_mtime), "StoryWeave-Universal.apk", "application/vnd.android.package-archive", use_container_width=True, key="ft_apk_fat")
 
     st.markdown("""
     <div class="footer-container">

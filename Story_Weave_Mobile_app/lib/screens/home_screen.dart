@@ -10,17 +10,21 @@ import '../widgets/audio_player_widget.dart';
 import '../widgets/custom_drawer.dart';
 import '../services/share_service.dart';
 import '../widgets/day_night_switch.dart';
+import '../widgets/app_update_dialog.dart';
 import 'history_screen.dart';
 import 'about_screen.dart';
+import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final bool isDarkMode;
   final VoidCallback onToggleTheme;
+  final bool runStartupHealthCheck;
 
   const HomeScreen({
     super.key,
     required this.isDarkMode,
     required this.onToggleTheme,
+    this.runStartupHealthCheck = true,
   });
 
   @override
@@ -54,8 +58,17 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   void initState() {
     super.initState();
-    // Silent background health check
-    ApiService().checkHealth();
+    if (widget.runStartupHealthCheck) {
+      ApiService().checkHealth();
+      AppUpdateChecker.checkOnceAfterFrame(context);
+    }
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    _descController.dispose();
+    super.dispose();
   }
 
   Future<void> _generateStory() async {
@@ -97,18 +110,28 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       }
 
-      // Auto save to local history
+      // Auto save to local history & sync if offline-generated earlier
       await StorageService.saveStory(story);
+      if (ApiService().lastGenerationUsedFallback) {
+        await StorageService.syncWithServer();
+      }
 
       if (mounted) {
         setState(() {
           _currentStory = story;
           _isGenerating = false;
         });
+        final usedFallback = ApiService().lastGenerationUsedFallback;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('✨ Story woven and saved to library!'),
-            backgroundColor: Color(0xFF10B981),
+          SnackBar(
+            content: Text(
+              usedFallback
+                  ? '✨ Story woven in offline mode & saved to library!'
+                  : '✨ Story woven and synced with Story Weave!',
+            ),
+            backgroundColor: usedFallback
+                ? const Color(0xFF0284C7)
+                : const Color(0xFF10B981),
           ),
         );
       }
@@ -138,6 +161,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (route == 'history') {
       Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => const HistoryScreen()),
+      );
+    } else if (route == 'settings') {
+      Navigator.of(context).push(
+        MaterialPageRoute(builder: (_) => const SettingsScreen()),
       );
     } else if (route == 'about') {
       Navigator.of(context).push(
@@ -195,6 +222,15 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: 'Server & Sync Settings',
+            icon: Icon(Icons.settings_outlined, color: primaryColor),
+            onPressed: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const SettingsScreen()),
+              );
+            },
+          ),
           Center(
             child: Padding(
               padding: const EdgeInsets.only(right: 14),
@@ -381,7 +417,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             : const Color(0xFFF1F5F9),
                         labelStyle: TextStyle(
                           color: isSelected
-                              ? Colors.white
+                              ? (isDark ? Colors.black : Colors.white)
                               : (isDark ? Colors.white70 : AppTheme.lightTextSecondary),
                           fontWeight:
                               isSelected ? FontWeight.bold : FontWeight.normal,
@@ -690,6 +726,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       audioUrl: _currentStory!.audioUrl,
                       isSynthesizing: _isAudioSynthesizing,
                       onSynthesizeRequested: () async {
+                        final messenger = ScaffoldMessenger.of(context);
                         setState(() => _isAudioSynthesizing = true);
                         try {
                           final aud = await ApiService()
@@ -699,11 +736,12 @@ class _HomeScreenState extends State<HomeScreen> {
                             final updated =
                                 _currentStory!.copyWith(audioUrl: aud);
                             await StorageService.updateStory(updated);
+                            if (!mounted) return;
                             setState(() {
                               _currentStory = updated;
                               _isAudioSynthesizing = false;
                             });
-                            ScaffoldMessenger.of(context).showSnackBar(
+                            messenger.showSnackBar(
                               const SnackBar(
                                 content: Text(
                                     '✨ Audio ready! Press play to listen.'),
@@ -712,7 +750,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             );
                           } else {
                             setState(() => _isAudioSynthesizing = false);
-                            ScaffoldMessenger.of(context).showSnackBar(
+                            messenger.showSnackBar(
                               const SnackBar(
                                 content: Text(
                                     'Could not synthesize audio. Please try again.'),

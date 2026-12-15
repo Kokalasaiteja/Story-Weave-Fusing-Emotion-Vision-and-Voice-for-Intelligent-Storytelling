@@ -125,25 +125,45 @@ source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-#### B. Set Your Secrets (Optional Gemini API Key)
-Add your Gemini API key in `.streamlit/secrets.toml` or Streamlit Cloud Secrets:
+#### B. Set Your Secrets & Cloud Sync (Optional)
+Add your Gemini API key (and optional Render/Cloud sync keys) in `.streamlit/secrets.toml`, Streamlit Cloud Secrets, or Render Environment Variables:
 
 ```toml
-[general]
 GEMINI_API_KEY = "your_gemini_api_key_here"
-HF_API_KEY = "your_huggingface_api_key_here"
+
+# Optional: Point Streamlit Web to your deployed Render FastAPI URL so Web & Mobile stay in sync
+STORY_WEAVE_API_URL = "https://your-story-weave-api.onrender.com"
+
+# Optional on Render (so saved stories survive Render free-tier sleep/redeploy):
+# Option 1 (Free): GitHub Gist persistence
+GITHUB_SYNC_TOKEN = "ghp_your_gist_token"
+GITHUB_SYNC_GIST_ID = "your_gist_id"
+
+# Option 2 (Free): Supabase Postgres REST persistence
+# SUPABASE_URL = "https://your-project.supabase.co"
+# SUPABASE_KEY = "your_supabase_service_or_anon_key"
+
+# Option 3 (Render Disk): Mount a Render Persistent Disk at /var/data
+# STORY_DATA_DIR = "/var/data"
 ```
 
 > [!NOTE]
 > *Never hardcode API keys in your code. Use Streamlit secrets or environment variables.*  
 > If no API key is provided, Story Weave runs in a built-in **Creative Fallback Mode** so you can test all features immediately without any setup.
 
-#### C. Run the Web App Locally
+#### C. Run the Web App & FastAPI Sync Server
 ```bash
+# Start Streamlit Web UI (Port 8501)
 streamlit run app.py
+
+# Start FastAPI Mobile & Sync API (Port 8000) in a second terminal
+uvicorn api:app --host 0.0.0.0 --port 8000
 ```
 
 Open your browser at **`http://localhost:8501`** and enjoy storytelling!
+
+> [!TIP]
+> **Auto-Updating APKs & In-App Update Alerts**: Pushing changes under `Story_Weave_Mobile_app/` triggers `.github/workflows/build-apk.yml`, which compiles all 4 release APKs, updates `Story_Weave_Web/media/app_version.json` and `README.md` sizes, and alerts installed Android apps when a newer version is available.
 
 ---
 
