@@ -1,5 +1,8 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
 import '../config/app_version.dart';
 import '../models/story_model.dart';
 import 'storage_service.dart';
@@ -11,7 +14,22 @@ class ApiService {
   factory ApiService() => _instance;
   ApiService._internal();
 
-  String _baseUrl = 'http://10.0.2.2:8000';
+  static const String _defaultBackendUrl = String.fromEnvironment(
+    'STORY_WEAVE_API_URL',
+    defaultValue: '',
+  );
+  static const String _supabaseUrl = String.fromEnvironment(
+    'SUPABASE_URL',
+    defaultValue: '',
+  );
+  static const String _supabaseKey = String.fromEnvironment(
+    'SUPABASE_KEY',
+    defaultValue: '',
+  );
+
+  String _baseUrl = _defaultBackendUrl.isNotEmpty
+      ? _defaultBackendUrl
+      : 'http://10.0.2.2:8000';
   ServerStatus currentStatus = ServerStatus.checking;
   final Map<String, String> _sessionCookies = {};
   String? _csrfToken;
@@ -20,9 +38,16 @@ class ApiService {
   String? lastFallbackReason;
 
   String get baseUrl => _baseUrl;
+  static bool get hasSupabaseCloudSync =>
+      _supabaseUrl.trim().isNotEmpty && _supabaseKey.trim().isNotEmpty;
 
   Future<void> init() async {
-    _baseUrl = await StorageService.getBaseUrl();
+    final saved = await StorageService.getBaseUrl();
+    if (_defaultBackendUrl.isNotEmpty) {
+      _baseUrl = _defaultBackendUrl;
+    } else if (saved.isNotEmpty) {
+      _baseUrl = saved;
+    }
   }
 
   void updateBaseUrl(String newUrl) {
@@ -38,10 +63,20 @@ class ApiService {
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       return trimmed;
     }
+    if (_isLoopbackOrEmulatorHost(_baseUrl) && currentStatus != ServerStatus.online) {
+      return trimmed;
+    }
     if (trimmed.startsWith('/')) {
       return '$_baseUrl$trimmed';
     }
     return '$_baseUrl/$trimmed';
+  }
+
+  static bool _isLoopbackOrEmulatorHost(String url) {
+    final lower = url.toLowerCase();
+    return lower.contains('10.0.2.2') ||
+        lower.contains('127.0.0.1') ||
+        lower.contains('localhost');
   }
 
   Map<String, String> _buildHeaders() {
@@ -220,21 +255,88 @@ class ApiService {
     return hash;
   }
 
-  static String buildFallbackTtsUrl(String text) {
-    final cleanText = text
-        .replaceAll(RegExp(r'^(Title|Genre|Characters|Concept|Original Concept|Introduction|Story|Conclusion):\s*', caseSensitive: false, multiLine: true), '')
+  static String cleanTextForTts(String text) {
+    return text
+        .replaceAll(
+          RegExp(
+            r'^(Title|Genre|Characters|Concept|Original Concept|Introduction|Story|Conclusion):\s*',
+            caseSensitive: false,
+            multiLine: true,
+          ),
+          '',
+        )
         .replaceAll(RegExp(r'[#*_~`\r\n\t]', unicode: true), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
-    // Keep <= 180 chars on a word boundary so Google Translate TTS does not return HTTP 400/414.
-    String sample = cleanText;
-    if (sample.length > 180) {
-      sample = sample.substring(0, 180);
-      final lastSpace = sample.lastIndexOf(' ');
-      if (lastSpace > 80) {
-        sample = sample.substring(0, lastSpace);
+  }
+
+  /// Splits story text into sentence/word-safe segments (<= [maxChunkChars]) for TTS endpoints.
+  static List<String> splitTextForTtsChunks(
+    String rawText, {
+    int maxChunkChars = 175,
+    int maxChunks = 16,
+  }) {
+    final clean = cleanTextForTts(rawText);
+    if (clean.isEmpty) return [];
+
+    final chunks = <String>[];
+    String remaining = clean;
+    while (remaining.isNotEmpty && chunks.length < maxChunks) {
+      if (remaining.length <= maxChunkChars) {
+        chunks.add(remaining);
+        break;
+      }
+      final window = remaining.substring(0, maxChunkChars);
+      int splitAt = -1;
+      for (final punct in ['. ', '! ', '? ', '; ', ', ']) {
+        final idx = window.lastIndexOf(punct);
+        if (idx > maxChunkChars ~/ 2 && idx + punct.length > splitAt) {
+          splitAt = idx + 1;
+        }
+      }
+      if (splitAt <= 0) {
+        final spaceIdx = window.lastIndexOf(' ');
+        splitAt = spaceIdx > maxChunkChars ~/ 3 ? spaceIdx : maxChunkChars;
+      }
+      final part = remaining.substring(0, splitAt).trim();
+      if (part.isNotEmpty) chunks.add(part);
+      remaining = remaining.substring(splitAt).trim();
+    }
+    return chunks;
+  }
+
+  /// Strips leading ID3v2 metadata headers so sequential MP3 clips concatenate cleanly.
+  static Uint8List stripId3v2Tag(Uint8List bytes) {
+    if (bytes.length < 10 ||
+        bytes[0] != 0x49 ||
+        bytes[1] != 0x44 ||
+        bytes[2] != 0x33) {
+      return bytes;
+    }
+    final tagSize = ((bytes[6] & 0x7F) << 21) |
+        ((bytes[7] & 0x7F) << 14) |
+        ((bytes[8] & 0x7F) << 7) |
+        (bytes[9] & 0x7F);
+    int offset = 10 + tagSize;
+    if ((bytes[5] & 0x10) != 0) offset += 10;
+    if (offset >= bytes.length) return Uint8List(0);
+    return Uint8List.sublistView(bytes, offset);
+  }
+
+  static Uint8List concatenateMp3Chunks(List<Uint8List> chunks) {
+    final builder = BytesBuilder(copy: false);
+    for (int i = 0; i < chunks.length; i++) {
+      final chunk = i == 0 ? chunks[i] : stripId3v2Tag(chunks[i]);
+      if (chunk.isNotEmpty) {
+        builder.add(chunk);
       }
     }
+    return builder.toBytes();
+  }
+
+  static String buildFallbackTtsUrl(String text) {
+    final chunks = splitTextForTtsChunks(text, maxChunkChars: 180, maxChunks: 1);
+    final sample = chunks.isNotEmpty ? chunks.first : cleanTextForTts(text);
     final encoded = Uri.encodeComponent(sample);
     return 'https://translate.google.com/translate_tts?ie=UTF-8&q=$encoded&tl=en&client=tw-ob';
   }
@@ -299,27 +401,140 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
   }
 
   Future<String?> synthesizeAudio(String text) async {
-    try {
-      final uri = Uri.parse('$_baseUrl/api/generate_audio');
-      final res = await http
-          .post(
-            uri,
-            headers: _buildHeaders(),
-            body: json.encode({'text': text}),
-          )
-          .timeout(const Duration(seconds: 15));
-      if (res.statusCode == 200) {
-        final data = json.decode(utf8.decode(res.bodyBytes));
-        final resolved = _resolveMediaUrl(data['audio_url']?.toString());
-        if (resolved != null) return resolved;
-      }
-    } catch (_) {}
+    if (!_isLoopbackOrEmulatorHost(_baseUrl) || currentStatus == ServerStatus.online) {
+      try {
+        final uri = Uri.parse('$_baseUrl/api/generate_audio');
+        final res = await http
+            .post(
+              uri,
+              headers: _buildHeaders(),
+              body: json.encode({'text': text}),
+            )
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode == 200) {
+          final data = json.decode(utf8.decode(res.bodyBytes));
+          final resolved = _resolveMediaUrl(data['audio_url']?.toString());
+          if (resolved != null) return resolved;
+        }
+      } catch (_) {}
+    }
 
     try {
       return buildFallbackTtsUrl(text);
     } catch (_) {
       return null;
     }
+  }
+
+  /// Resolves or synthesizes a complete playable & shareable local MP3 file for [storyText].
+  /// Checks cached files first, tries valid non-loopback remote MP3 URLs, and otherwise
+  /// stitches multi-chunk TTS MPEG frames cleanly so full-story playback & sharing work offline from Render.
+  Future<String?> synthesizeFullStoryAudioFile(
+    String storyText, {
+    String? preferredAudioUrl,
+  }) async {
+    try {
+      final clean = cleanTextForTts(storyText);
+      final cacheSeed = (clean.isNotEmpty ? clean : (preferredAudioUrl ?? '')).trim();
+      if (cacheSeed.isEmpty) return null;
+
+      final tempDir = await getTemporaryDirectory();
+      final outFile = File(
+        '${tempDir.path}${Platform.pathSeparator}sw_full_${_stableHash(cacheSeed).toRadixString(16)}.mp3',
+      );
+      if (outFile.existsSync() && outFile.lengthSync() > 1024) {
+        return outFile.path;
+      }
+
+      if (preferredAudioUrl != null && preferredAudioUrl.trim().isNotEmpty) {
+        final trimmed = preferredAudioUrl.trim();
+        if (!trimmed.startsWith('http://') && !trimmed.startsWith('https://')) {
+          if (!trimmed.startsWith('/') && File(trimmed).existsSync()) {
+            return trimmed;
+          }
+        } else {
+          final isGoogleShortTts = trimmed.contains('translate.google.com') && clean.length > 200;
+          final isDeadLocal = _isLoopbackOrEmulatorHost(trimmed) && currentStatus != ServerStatus.online;
+          if (!isGoogleShortTts && !isDeadLocal) {
+            try {
+              final res = await http.get(
+                Uri.parse(trimmed),
+                headers: {
+                  'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+                  'Accept': 'audio/*,*/*;q=0.8',
+                },
+              ).timeout(Duration(seconds: _isLoopbackOrEmulatorHost(trimmed) ? 3 : 12));
+              if (res.statusCode == 200 && res.bodyBytes.length > 1024) {
+                await outFile.writeAsBytes(res.bodyBytes, flush: true);
+                return outFile.path;
+              }
+            } catch (_) {}
+          }
+        }
+      }
+
+      // Try live FastAPI audio endpoint if available and reachable.
+      if (!_isLoopbackOrEmulatorHost(_baseUrl) || currentStatus == ServerStatus.online) {
+        try {
+          final apiRes = await http
+              .post(
+                Uri.parse('$_baseUrl/api/generate_audio'),
+                headers: _buildHeaders(),
+                body: json.encode({'text': storyText}),
+              )
+              .timeout(const Duration(seconds: 12));
+          if (apiRes.statusCode == 200) {
+            final data = json.decode(utf8.decode(apiRes.bodyBytes));
+            final resolved = _resolveMediaUrl(data['audio_url']?.toString());
+            if (resolved != null && resolved.startsWith('http')) {
+              final dl = await http.get(Uri.parse(resolved)).timeout(const Duration(seconds: 12));
+              if (dl.statusCode == 200 && dl.bodyBytes.length > 1024) {
+                await outFile.writeAsBytes(dl.bodyBytes, flush: true);
+                return outFile.path;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      // Multi-chunk full story MP3 synthesis so web-synced & mobile stories play and share completely.
+      final chunks = splitTextForTtsChunks(storyText, maxChunkChars: 175, maxChunks: 16);
+      if (chunks.isEmpty) return null;
+
+      final fetched = <Uint8List>[];
+      const int batchSize = 3;
+      for (int i = 0; i < chunks.length; i += batchSize) {
+        final batch = chunks.sublist(i, i + batchSize > chunks.length ? chunks.length : i + batchSize);
+        final results = await Future.wait(batch.map((seg) async {
+          try {
+            final ttsUrl = 'https://translate.google.com/translate_tts?ie=UTF-8&q=${Uri.encodeComponent(seg)}&tl=en&client=tw-ob';
+            final res = await http.get(
+              Uri.parse(ttsUrl),
+              headers: {
+                'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36',
+                'Accept': 'audio/*,*/*;q=0.8',
+              },
+            ).timeout(const Duration(seconds: 10));
+            if (res.statusCode == 200 && res.bodyBytes.length > 256) {
+              return res.bodyBytes;
+            }
+          } catch (_) {}
+          return null;
+        }));
+        for (final item in results) {
+          if (item != null) fetched.add(item);
+        }
+      }
+
+      if (fetched.isNotEmpty) {
+        final combined = concatenateMp3Chunks(fetched);
+        if (combined.length > 512) {
+          await outFile.writeAsBytes(combined, flush: true);
+          return outFile.path;
+        }
+      }
+    } catch (_) {}
+    return null;
   }
 
   Future<List<StoryModel>?> fetchStories() async {
@@ -340,7 +555,58 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
     return null;
   }
 
+  Map<String, String> _supabaseHeaders(String key, {bool includeJson = false}) {
+    final headers = <String, String>{'apikey': key};
+    if (!key.startsWith('sb_publishable_')) {
+      headers['Authorization'] = 'Bearer $key';
+    }
+    if (includeJson) {
+      headers['Content-Type'] = 'application/json';
+      headers['Prefer'] = 'resolution=merge-duplicates';
+    }
+    return headers;
+  }
+
+  Future<List<StoryModel>?> _syncStoriesWithSupabase(List<StoryModel> localStories) async {
+    if (!hasSupabaseCloudSync) return null;
+    final cleanBase = _supabaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+    final key = _supabaseKey.trim();
+    final headers = _supabaseHeaders(key, includeJson: true);
+    try {
+      if (localStories.isNotEmpty) {
+        await http
+            .post(
+              Uri.parse('$cleanBase/rest/v1/stories?on_conflict=id'),
+              headers: headers,
+              body: json.encode(localStories.map((s) => s.toServerMap()).toList()),
+            )
+            .timeout(const Duration(seconds: 10));
+      }
+      final res = await http
+          .get(
+            Uri.parse('$cleanBase/rest/v1/stories?select=*&order=created_at.desc'),
+            headers: headers,
+          )
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode == 200) {
+        final List raw = json.decode(utf8.decode(res.bodyBytes));
+        return raw.map((e) {
+          final m = StoryModel.fromMap(Map<String, dynamic>.from(e));
+          return m.copyWith(audioUrl: _resolveMediaUrl(m.audioUrl));
+        }).toList();
+      }
+    } catch (_) {}
+    return null;
+  }
+
   Future<List<StoryModel>?> syncStories(List<StoryModel> localStories) async {
+    if (hasSupabaseCloudSync) {
+      final cloudMerged = await _syncStoriesWithSupabase(localStories);
+      if (cloudMerged != null) {
+        currentStatus = ServerStatus.online;
+        return cloudMerged;
+      }
+    }
     if (currentStatus != ServerStatus.online &&
         (_baseUrl.contains('onrender.com') || _baseUrl.contains('render'))) {
       await checkHealth();
@@ -370,6 +636,20 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
 
   Future<bool> deleteRemoteStories(List<String> ids) async {
     if (ids.isEmpty) return true;
+    if (hasSupabaseCloudSync) {
+      try {
+        final cleanBase = _supabaseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+        final key = _supabaseKey.trim();
+        final csv = ids.map((id) => Uri.encodeComponent(id)).join(',');
+        final res = await http
+            .delete(
+              Uri.parse('$cleanBase/rest/v1/stories?id=in.($csv)'),
+              headers: _supabaseHeaders(key),
+            )
+            .timeout(const Duration(seconds: 6));
+        if (res.statusCode == 200 || res.statusCode == 204) return true;
+      } catch (_) {}
+    }
     try {
       final res = await http
           .post(
@@ -403,54 +683,136 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
 
   static const String _githubManifestUrl =
       'https://raw.githubusercontent.com/Kokalasaiteja/Story-Weave-Fusing-Emotion-Vision-and-Voice-for-Intelligent-Storytelling/main/Story_Weave_Web/media/app_version.json';
+  static const String _githubMediaBaseUrl =
+      'https://github.com/Kokalasaiteja/Story-Weave-Fusing-Emotion-Vision-and-Voice-for-Intelligent-Storytelling/raw/main/Story_Weave_Web/media';
 
-  /// Checks backend (/app-version) first, then GitHub raw app_version.json,
-  /// to detect newer APK releases for in-app update alerts.
+  static Map<String, dynamic>? _parseAppVersionPayload(
+    String body, {
+    required bool isGithubManifest,
+    required String baseUrl,
+  }) {
+    try {
+      final decoded = json.decode(body);
+      if (decoded is! Map) return null;
+      if (!isGithubManifest && decoded['success'] == false) return null;
+
+      final remoteVersion = decoded['latest_version']?.toString().trim() ?? '';
+      final remoteBuild =
+          int.tryParse(decoded['latest_build_number']?.toString() ?? '0') ?? 0;
+      if (remoteVersion.isEmpty && remoteBuild <= 0) return null;
+
+      final effectiveVersion =
+          remoteVersion.isNotEmpty ? remoteVersion : AppVersionConfig.versionName;
+      return {
+        'version': effectiveVersion,
+        'build': remoteBuild,
+        'version_display':
+            decoded['version_display']?.toString() ?? 'v$effectiveVersion',
+        'arm64_apk_url': isGithubManifest
+            ? '$_githubMediaBaseUrl/app-arm64-v8a-release.apk'
+            : (decoded['arm64_apk_url']?.toString() ??
+                '$baseUrl/download-apk/app-arm64-v8a-release.apk'),
+        'universal_apk_url': isGithubManifest
+            ? '$_githubMediaBaseUrl/app-release.apk'
+            : (decoded['universal_apk_url']?.toString() ??
+                '$baseUrl/download-apk/app-release.apk'),
+        'arm64_size': decoded['arm64_size']?.toString() ?? '',
+        'universal_size': decoded['universal_size']?.toString() ?? '',
+        'release_notes': decoded['release_notes']?.toString() ?? '',
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static int _compareRemoteCandidates(
+    Map<String, dynamic> a,
+    Map<String, dynamic> b,
+  ) {
+    final aParts = AppVersionConfig.parseVersionParts(a['version']?.toString() ?? '0.0.0');
+    final bParts = AppVersionConfig.parseVersionParts(b['version']?.toString() ?? '0.0.0');
+    final len = aParts.length > bParts.length ? aParts.length : bParts.length;
+    for (int i = 0; i < len; i++) {
+      final av = i < aParts.length ? aParts[i] : 0;
+      final bv = i < bParts.length ? bParts[i] : 0;
+      if (av != bv) return av.compareTo(bv);
+    }
+    final ab = (a['build'] as int?) ?? 0;
+    final bb = (b['build'] as int?) ?? 0;
+    return ab.compareTo(bb);
+  }
+
+  /// Checks both the configured backend (/app-version) and GitHub raw app_version.json
+  /// concurrently so newly pushed APK releases trigger alerts promptly even when offline
+  /// from local dev servers or before cloud servers finish redeploying.
   Future<Map<String, dynamic>> checkAppUpdate() async {
-    final endpoints = <String>[
-      '$_baseUrl/app-version',
-      _githubManifestUrl,
-    ];
+    final ts = DateTime.now().millisecondsSinceEpoch;
+    final noCacheHeaders = {
+      'Accept': 'application/json',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'Pragma': 'no-cache',
+    };
 
-    for (final endpoint in endpoints) {
+    Future<Map<String, dynamic>?> fetchManifest(
+      String url, {
+      required bool isGithub,
+    }) async {
       try {
         final res = await http
-            .get(Uri.parse(endpoint), headers: {'Accept': 'application/json'})
-            .timeout(const Duration(seconds: 6));
-
+            .get(Uri.parse(url), headers: noCacheHeaders)
+            .timeout(const Duration(seconds: 7));
         if (res.statusCode == 200) {
-          final parsed = json.decode(utf8.decode(res.bodyBytes));
-          if (parsed is Map) {
-            final remoteVersion =
-                parsed['latest_version']?.toString().trim() ??
-                    AppVersionConfig.versionName;
-            final remoteBuild =
-                int.tryParse(parsed['latest_build_number']?.toString() ?? '0') ??
-                    0;
-            final hasUpdate = AppVersionConfig.isRemoteNewer(
-              remoteVersion: remoteVersion,
-              remoteBuildNumber: remoteBuild,
-            );
-            return {
-              'success': true,
-              'has_update': hasUpdate,
-              'latest_version': remoteVersion,
-              'latest_build_number': remoteBuild,
-              'version_display':
-                  parsed['version_display']?.toString() ?? 'v$remoteVersion',
-              'arm64_apk_url': parsed['arm64_apk_url']?.toString() ??
-                  '$_baseUrl/download-apk/app-arm64-v8a-release.apk',
-              'universal_apk_url': parsed['universal_apk_url']?.toString() ??
-                  '$_baseUrl/download-apk/app-release.apk',
-              'arm64_size': parsed['arm64_size']?.toString() ?? '',
-              'universal_size': parsed['universal_size']?.toString() ?? '',
-              'release_notes': parsed['release_notes']?.toString() ?? '',
-            };
-          }
+          return _parseAppVersionPayload(
+            utf8.decode(res.bodyBytes),
+            isGithubManifest: isGithub,
+            baseUrl: _baseUrl,
+          );
         }
       } catch (_) {}
+      return null;
     }
-    return {'success': false, 'has_update': false};
+
+    final results = await Future.wait([
+      fetchManifest('$_baseUrl/app-version?t=$ts', isGithub: false),
+      fetchManifest('$_githubManifestUrl?t=$ts', isGithub: true),
+    ]);
+
+    final backendManifest = results[0];
+    final githubManifest = results[1];
+    Map<String, dynamic>? chosen;
+    if (backendManifest != null && githubManifest != null) {
+      chosen = _compareRemoteCandidates(githubManifest, backendManifest) > 0
+          ? githubManifest
+          : backendManifest;
+    } else {
+      chosen = backendManifest ?? githubManifest;
+    }
+
+    if (chosen == null) {
+      return {'success': false, 'has_update': false};
+    }
+
+    final remoteVersion = chosen['version']?.toString() ?? AppVersionConfig.versionName;
+    final remoteBuild = (chosen['build'] as int?) ?? 0;
+    final hasUpdate = AppVersionConfig.isRemoteNewer(
+      remoteVersion: remoteVersion,
+      remoteBuildNumber: remoteBuild,
+    );
+
+    return {
+      'success': true,
+      'has_update': hasUpdate,
+      'latest_version': remoteVersion,
+      'latest_build_number': remoteBuild,
+      'version_display': chosen['version_display']?.toString() ?? 'v$remoteVersion',
+      'arm64_apk_url': chosen['arm64_apk_url']?.toString() ??
+          '$_baseUrl/download-apk/app-arm64-v8a-release.apk',
+      'universal_apk_url': chosen['universal_apk_url']?.toString() ??
+          '$_baseUrl/download-apk/app-release.apk',
+      'arm64_size': chosen['arm64_size']?.toString() ?? '',
+      'universal_size': chosen['universal_size']?.toString() ?? '',
+      'release_notes': chosen['release_notes']?.toString() ?? '',
+    };
   }
 
   Future<Map<String, dynamic>?> getApkInfo() async {

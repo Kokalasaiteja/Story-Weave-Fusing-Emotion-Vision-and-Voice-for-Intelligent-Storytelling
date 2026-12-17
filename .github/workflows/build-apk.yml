@@ -67,6 +67,9 @@ jobs:
           --build-number="${{ steps.app_meta.outputs.build_number }}"
           --dart-define="APP_VERSION=${{ steps.app_meta.outputs.version_name }}"
           --dart-define="APP_BUILD_NUMBER=${{ steps.app_meta.outputs.build_number }}"
+          --dart-define="STORY_WEAVE_API_URL=${{ secrets.STORY_WEAVE_API_URL || '' }}"
+          --dart-define="SUPABASE_URL=${{ secrets.SUPABASE_URL || '' }}"
+          --dart-define="SUPABASE_KEY=${{ secrets.SUPABASE_KEY || '' }}"
 
       - name: Build universal release APK
         working-directory: Story_Weave_Mobile_app
@@ -77,6 +80,9 @@ jobs:
           --build-number="${{ steps.app_meta.outputs.build_number }}"
           --dart-define="APP_VERSION=${{ steps.app_meta.outputs.version_name }}"
           --dart-define="APP_BUILD_NUMBER=${{ steps.app_meta.outputs.build_number }}"
+          --dart-define="STORY_WEAVE_API_URL=${{ secrets.STORY_WEAVE_API_URL || '' }}"
+          --dart-define="SUPABASE_URL=${{ secrets.SUPABASE_URL || '' }}"
+          --dart-define="SUPABASE_KEY=${{ secrets.SUPABASE_KEY || '' }}"
 
       - name: Verify APKs and architectures
         shell: bash

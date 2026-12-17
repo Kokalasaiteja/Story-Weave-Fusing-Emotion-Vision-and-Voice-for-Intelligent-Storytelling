@@ -253,6 +253,16 @@ def _push_to_gist(stories_list: List[Dict[str, Any]]) -> bool:
         return False
 
 
+def _supabase_headers(key: str, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    headers: Dict[str, str] = {"apikey": key}
+    # Only legacy JWT keys (eyJ...) belong in Authorization: Bearer; sb_publishable_ keys use apikey only.
+    if not key.startswith("sb_publishable_"):
+        headers["Authorization"] = f"Bearer {key}"
+    if extra:
+        headers.update(extra)
+    return headers
+
+
 def _pull_from_supabase() -> Optional[List[Dict[str, Any]]]:
     url = _get_config_value("SUPABASE_URL")
     key = _get_config_value("SUPABASE_KEY")
@@ -261,7 +271,7 @@ def _pull_from_supabase() -> Optional[List[Dict[str, Any]]]:
     try:
         res = requests.get(
             f"{url.rstrip('/')}/rest/v1/stories?select=*&order=created_at.desc",
-            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            headers=_supabase_headers(key),
             timeout=6,
         )
         if res.status_code == 200:
@@ -281,12 +291,13 @@ def _upsert_to_supabase(stories_list: List[Dict[str, Any]]) -> bool:
     try:
         res = requests.post(
             f"{url.rstrip('/')}/rest/v1/stories?on_conflict=id",
-            headers={
-                "apikey": key,
-                "Authorization": f"Bearer {key}",
-                "Content-Type": "application/json",
-                "Prefer": "resolution=merge-duplicates",
-            },
+            headers=_supabase_headers(
+                key,
+                {
+                    "Content-Type": "application/json",
+                    "Prefer": "resolution=merge-duplicates",
+                },
+            ),
             json=stories_list,
             timeout=8,
         )
@@ -304,7 +315,7 @@ def _delete_from_supabase(story_ids: List[str]) -> bool:
         ids_csv = ",".join(urllib.parse.quote(str(i)) for i in story_ids)
         res = requests.delete(
             f"{url.rstrip('/')}/rest/v1/stories?id=in.({ids_csv})",
-            headers={"apikey": key, "Authorization": f"Bearer {key}"},
+            headers=_supabase_headers(key),
             timeout=6,
         )
         return res.status_code in (200, 204)
@@ -312,11 +323,49 @@ def _delete_from_supabase(story_ids: List[str]) -> bool:
         return False
 
 
-def _remote_api_base() -> Optional[str]:
+def _remote_api_base(api_base: Optional[str] = None) -> Optional[str]:
+    if api_base and str(api_base).strip():
+        return str(api_base).strip().rstrip("/")
     val = _get_config_value("STORY_WEAVE_API_URL")
+    if not val:
+        cfg_file = DATA_DIR / "sync_config.json"
+        if cfg_file.exists():
+            try:
+                with open(cfg_file, "r", encoding="utf-8") as f:
+                    cfg = json.load(f)
+                if isinstance(cfg, dict) and cfg.get("api_url"):
+                    val = str(cfg["api_url"]).strip()
+            except Exception:
+                pass
     if not val:
         return None
     return val.rstrip("/")
+
+
+def save_runtime_sync_config(api_url: Optional[str] = None) -> bool:
+    """Persists optional user-configured shared Backend Sync Server URL locally for Web/API sharing."""
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        cfg_file = DATA_DIR / "sync_config.json"
+        cleaned = (api_url or "").strip().rstrip("/")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({"api_url": cleaned}, f, indent=2)
+        return True
+    except Exception:
+        return False
+
+
+def get_storage_status(api_base: Optional[str] = None) -> Dict[str, Any]:
+    """Reports active shared persistence backends without exposing secrets."""
+    resolved_api = _remote_api_base(api_base)
+    has_supabase = bool(_get_config_value("SUPABASE_URL") and _get_config_value("SUPABASE_KEY"))
+    has_gist = bool(_get_config_value("GITHUB_SYNC_TOKEN") and _get_config_value("GITHUB_SYNC_GIST_ID"))
+    return {
+        "api_url": resolved_api or "",
+        "supabase_configured": has_supabase,
+        "gist_configured": has_gist,
+        "cloud_persistent": bool(resolved_api or has_supabase or has_gist),
+    }
 
 
 def _push_cloud_snapshot(stories_list: List[Dict[str, Any]], upserted: Optional[List[Dict[str, Any]]] = None) -> None:
@@ -366,18 +415,16 @@ def _atomic_write_stories(stories_list: List[Dict[str, Any]]) -> None:
     os.replace(tmp_file, STORIES_FILE)
 
 
-def load_saved_stories() -> List[Dict[str, Any]]:
-    api_base = _remote_api_base()
-    if api_base:
+def load_saved_stories(api_base: Optional[str] = None) -> List[Dict[str, Any]]:
+    resolved_api = _remote_api_base(api_base)
+    remote_list: Optional[List[Dict[str, Any]]] = None
+    if resolved_api:
         try:
-            res = requests.get(f"{api_base}/api/stories", timeout=6)
+            res = requests.get(f"{resolved_api}/api/stories", timeout=6)
             if res.status_code == 200:
                 remote = (res.json() or {}).get("stories")
                 if isinstance(remote, list):
-                    normalized = [normalize_story(s) for s in remote if isinstance(s, dict)]
-                    with _STORE_LOCK:
-                        _atomic_write_stories(normalized)
-                    return normalized
+                    remote_list = [normalize_story(s) for s in remote if isinstance(s, dict)]
         except Exception:
             pass
 
@@ -393,14 +440,15 @@ def load_saved_stories() -> List[Dict[str, Any]]:
             except Exception:
                 local_list = [normalize_story(s) for s in DEFAULT_STORIES]
 
+        merged = local_list
         if cloud_list is not None:
-            merged = _merge_story_lists(local_list, cloud_list)
-            _atomic_write_stories(merged)
-            return merged
+            merged = _merge_story_lists(merged, cloud_list)
+        if remote_list is not None:
+            merged = _merge_story_lists(merged, remote_list)
 
-        if not STORIES_FILE.exists():
-            _atomic_write_stories(local_list)
-        return local_list
+        if cloud_list is not None or remote_list is not None or not STORIES_FILE.exists():
+            _atomic_write_stories(merged)
+        return merged
 
 
 def save_all_stories(stories_list: List[Dict[str, Any]]) -> bool:
@@ -414,12 +462,12 @@ def save_all_stories(stories_list: List[Dict[str, Any]]) -> bool:
             return False
 
 
-def upsert_story(story_dict: Dict[str, Any]) -> Dict[str, Any]:
+def upsert_story(story_dict: Dict[str, Any], api_base: Optional[str] = None) -> Dict[str, Any]:
     normalized = normalize_story(story_dict)
-    api_base = _remote_api_base()
-    if api_base:
+    resolved_api = _remote_api_base(api_base)
+    if resolved_api:
         try:
-            res = requests.post(f"{api_base}/api/stories", json=normalized, timeout=8)
+            res = requests.post(f"{resolved_api}/api/stories", json=normalized, timeout=8)
             if res.status_code == 200:
                 saved = (res.json() or {}).get("story")
                 if isinstance(saved, dict):
@@ -444,8 +492,24 @@ def upsert_story(story_dict: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-def sync_stories(incoming_stories: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Merge incoming stories (e.g., from Mobile) with stored & cloud stories by id, preserving newest update."""
+def sync_stories(incoming_stories: List[Dict[str, Any]], api_base: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Merge incoming stories (e.g., from Mobile or Web) with stored & cloud stories by id, preserving newest update."""
+    resolved_api = _remote_api_base(api_base)
+    remote_list: Optional[List[Dict[str, Any]]] = None
+    if resolved_api:
+        try:
+            res = requests.post(
+                f"{resolved_api}/api/stories/sync",
+                json={"stories": [normalize_story(s) for s in incoming_stories if isinstance(s, dict)]},
+                timeout=10,
+            )
+            if res.status_code == 200:
+                raw_remote = (res.json() or {}).get("stories")
+                if isinstance(raw_remote, list):
+                    remote_list = [normalize_story(s) for s in raw_remote if isinstance(s, dict)]
+        except Exception:
+            pass
+
     cloud_list = _pull_from_supabase() or _pull_from_gist()
     with _STORE_LOCK:
         try:
@@ -459,6 +523,8 @@ def sync_stories(incoming_stories: List[Dict[str, Any]]) -> List[Dict[str, Any]]
 
         if cloud_list is not None:
             existing = _merge_story_lists(existing, cloud_list)
+        if remote_list is not None:
+            existing = _merge_story_lists(existing, remote_list)
 
         incoming_norm = [normalize_story(raw) for raw in incoming_stories if isinstance(raw, dict)]
         ordered = _merge_story_lists(existing, incoming_norm)
@@ -467,18 +533,18 @@ def sync_stories(incoming_stories: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         return ordered
 
 
-def delete_saved_story(story_id: str) -> bool:
-    return delete_saved_stories([story_id]) > 0
+def delete_saved_story(story_id: str, api_base: Optional[str] = None) -> bool:
+    return delete_saved_stories([story_id], api_base=api_base) > 0
 
 
-def delete_saved_stories(story_ids: List[str]) -> int:
+def delete_saved_stories(story_ids: List[str], api_base: Optional[str] = None) -> int:
     ids_set = {str(i) for i in story_ids}
     if not ids_set:
         return 0
-    api_base = _remote_api_base()
-    if api_base:
+    resolved_api = _remote_api_base(api_base)
+    if resolved_api:
         try:
-            requests.post(f"{api_base}/api/stories/delete", json={"ids": list(ids_set)}, timeout=6)
+            requests.post(f"{resolved_api}/api/stories/delete", json={"ids": list(ids_set)}, timeout=6)
         except Exception:
             pass
 
@@ -605,28 +671,78 @@ As evening settled peacefully over {setting}, {name1} and {name2} looked back wi
 
 
 def extract_visual_prompt_simple(story: str, title: str, genre: str = "") -> str:
-    body_lines = []
-    skip_prefixes = ("title:", "genre:", "concept:", "original concept:", "characters:", "introduction:", "story:", "conclusion:")
+    sections: Dict[str, List[str]] = {}
+    current_section = ""
+    header_map = {
+        "title:": "title",
+        "genre:": "genre",
+        "concept:": "concept",
+        "original concept:": "original_concept",
+        "characters:": "characters",
+        "introduction:": "introduction",
+        "story:": "story",
+        "conclusion:": "conclusion",
+    }
     for raw in story.splitlines():
         s = raw.strip()
         if not s:
             continue
-        if s.lower().startswith(skip_prefixes):
-            continue
-        body_lines.append(s)
-    summary = " ".join(body_lines[:3])[:170]
-    genre_hint = f"{genre} atmosphere, " if genre else ""
-    return f"Cinematic digital illustration of {title}. {summary}. {genre_hint}detailed characters, volumetric lighting, 8k render."
+        low = s.lower()
+        matched_header = None
+        for prefix, sec_key in header_map.items():
+            if low.startswith(prefix):
+                matched_header = sec_key
+                rest = s[len(prefix):].strip()
+                sections.setdefault(sec_key, [])
+                if rest:
+                    sections[sec_key].append(rest)
+                break
+        if matched_header is not None:
+            current_section = matched_header
+        elif current_section:
+            sections.setdefault(current_section, []).append(s)
+
+    char_names: List[str] = []
+    for line in sections.get("characters", [])[:3]:
+        cleaned_line = re.sub(r"^\d+\.\s*", "", line).strip()
+        name_part = cleaned_line.split(":", 1)[0].strip()
+        if name_part:
+            char_names.append(name_part)
+
+    intro_text = " ".join(sections.get("introduction", [])).strip()
+    story_body = " ".join(sections.get("story", [])).strip()
+    concept_text = " ".join(sections.get("concept", []) or sections.get("original_concept", [])).strip()
+
+    scene_source = intro_text or story_body or concept_text
+    if scene_source:
+        first_sentence = re.split(r"(?<=[.!?])\s+", scene_source)[0].strip()
+        scene_snippet = (first_sentence if len(first_sentence) >= 25 else scene_source)[:155].strip()
+    else:
+        scene_snippet = title.strip()
+
+    char_hint = f" with {' and '.join(char_names[:2])}" if char_names else ""
+    genre_hint = f", {genre} atmosphere" if genre else ""
+    return f"Cinematic digital illustration of {title}{char_hint}: {scene_snippet}{genre_hint}, volumetric lighting, 8k render."
+
+
+def clean_visual_scene_text(visual_prompt: str, title: str = "", max_chars: int = 230) -> str:
+    text = re.sub(r"[*_`#]+", "", visual_prompt or "").strip()
+    text = re.sub(r"^(?:visual\s*(?:scene|prompt)|scene|prompt)\s*:\s*", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"\s+", " ", text).strip().strip('"').strip("'")
+    if len(text) > max_chars:
+        cut = text[:max_chars]
+        last_space = cut.rfind(" ")
+        text = cut[:last_space] if last_space > 80 else cut
+    return text or f"Cinematic illustration of {title}"
 
 
 def build_pollinations_url(visual_prompt: str, title: str = "", seed: Optional[int] = None) -> str:
+    clean_scene = clean_visual_scene_text(visual_prompt, title=title, max_chars=230)
     if seed is None:
-        seed = int(hashlib.md5(f"{title}|{visual_prompt}".encode("utf-8")).hexdigest()[:8], 16) % 100000
-    clean_scene = (visual_prompt or f"Cinematic illustration of {title}")[:200]
-    base_negative = "blurry, low resolution, distorted, extra limbs, text, watermark"
-    full_prompt = f"High quality detailed illustration. Sharp focus. Scene: {clean_scene} --no {base_negative}"
+        seed = int(hashlib.md5(f"{title}|{clean_scene}".encode("utf-8")).hexdigest()[:8], 16) % 100000
+    full_prompt = f"High quality detailed cinematic illustration, sharp focus. {clean_scene}"
     encoded = urllib.parse.quote(full_prompt)
-    return f"https://image.pollinations.ai/prompt/{encoded}?width=512&height=512&seed={seed}"
+    return f"https://image.pollinations.ai/prompt/{encoded}?width=512&height=512&seed={seed}&nologo=true"
 
 
 def clean_text_for_tts(text: str) -> str:

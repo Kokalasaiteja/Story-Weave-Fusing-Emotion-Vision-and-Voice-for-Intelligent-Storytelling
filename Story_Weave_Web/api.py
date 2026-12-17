@@ -18,6 +18,7 @@ from story_store import (
     build_pollinations_url,
     build_story_prompt,
     call_gemini_text,
+    clean_visual_scene_text,
     delete_saved_stories,
     delete_saved_story,
     extract_visual_prompt_simple,
@@ -140,9 +141,8 @@ def _generate_all_sync(req: StoryRequest) -> Dict[str, Any]:
         used_fallback = True
 
     visual_gen_prompt = (
-        "Extract ONE clear visual scene from this story. "
-        "Describe only visible elements (characters, environment, action, lighting). "
-        "No emotions. Max 35 words:\n"
+        f"Extract ONE clear cinematic visual illustration prompt matching this story (Title: {title}, Genre: {genre}). "
+        "Describe only visible subjects, characters, setting, and action. No markdown or headings. Under 35 words:\n"
         f"{story_text}"
     )
     visual_prompt = None
@@ -150,6 +150,7 @@ def _generate_all_sync(req: StoryRequest) -> Dict[str, Any]:
         visual_prompt, _ = call_gemini_text(visual_gen_prompt, api_key=req.gemini_api_key)
     if not visual_prompt:
         visual_prompt = extract_visual_prompt_simple(story_text, title, genre)
+    visual_prompt = clean_visual_scene_text(visual_prompt, title=title, max_chars=230)
 
     image_url = build_pollinations_url(visual_prompt, title)
 

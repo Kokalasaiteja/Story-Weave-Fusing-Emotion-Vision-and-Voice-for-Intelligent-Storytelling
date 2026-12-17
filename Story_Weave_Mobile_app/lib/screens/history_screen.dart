@@ -64,10 +64,10 @@ class _HistoryScreenState extends State<HistoryScreen> {
         SnackBar(
           content: Text(
             synced
-                ? '🔄 Library synced with Story Weave server!'
-                : '⚠️ Could not reach server; showing local library.',
+                ? '🔄 Library synced across devices!'
+                : '📚 Showing saved local library.',
           ),
-          backgroundColor: synced ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
+          backgroundColor: synced ? const Color(0xFF10B981) : const Color(0xFF0284C7),
         ),
       );
     }
@@ -263,6 +263,7 @@ class _HistoryScreenState extends State<HistoryScreen> {
                               const SizedBox(height: 10),
                               AudioPlayerWidget(
                                 audioUrl: currentStory.audioUrl,
+                                storyText: currentStory.storyText,
                                 isSynthesizing: isSynthesizing,
                                 onSynthesizeRequested: () async {
                                   setModalState(() => isSynthesizing = true);

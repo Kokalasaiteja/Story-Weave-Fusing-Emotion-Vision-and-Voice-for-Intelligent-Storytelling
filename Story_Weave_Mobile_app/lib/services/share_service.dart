@@ -47,58 +47,23 @@ class ShareService {
       }
     }
 
-    // 2. Download & attach narration audio
-    String? audUrl = story.audioUrl;
-    if (audUrl == null || audUrl.isEmpty) {
-      try {
-        audUrl = await ApiService().synthesizeAudio(story.storyText);
-      } catch (e) {
-        debugPrint('Audio synthesis for share error: $e');
+    // 2. Download or synthesize full narration MP3 & attach
+    try {
+      final localAudioPath = await ApiService().synthesizeFullStoryAudioFile(
+        story.storyText,
+        preferredAudioUrl: story.audioUrl,
+      );
+      if (localAudioPath != null && File(localAudioPath).existsSync()) {
+        files.add(
+          XFile(
+            localAudioPath,
+            mimeType: 'audio/mpeg',
+            name: '${safeTitle}_narration.mp3',
+          ),
+        );
       }
-    }
-
-    bool audioAdded = false;
-    if (audUrl != null && audUrl.isNotEmpty) {
-      try {
-        if (audUrl.startsWith('http://') || audUrl.startsWith('https://')) {
-          final res = await http.get(
-            Uri.parse(audUrl),
-            headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36'},
-          ).timeout(const Duration(seconds: 12));
-          if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-            final audFile = File('${tempDir.path}/story_${story.id}_narration.mp3');
-            await audFile.writeAsBytes(res.bodyBytes);
-            files.add(XFile(audFile.path, mimeType: 'audio/mpeg', name: '${safeTitle}_narration.mp3'));
-            audioAdded = true;
-          }
-        } else if (File(audUrl).existsSync()) {
-          files.add(XFile(audUrl, mimeType: 'audio/mpeg', name: '${safeTitle}_narration.mp3'));
-          audioAdded = true;
-        }
-      } catch (e) {
-        debugPrint('Audio share fetch error: $e');
-      }
-    }
-
-    if (!audioAdded && audUrl != null && !audUrl.contains('translate.google.com')) {
-      try {
-        final freshUrl = await ApiService().synthesizeAudio(story.storyText);
-        if (freshUrl != null &&
-            freshUrl != audUrl &&
-            (freshUrl.startsWith('http://') || freshUrl.startsWith('https://'))) {
-          final res = await http.get(
-            Uri.parse(freshUrl),
-            headers: {'User-Agent': 'Mozilla/5.0 (Linux; Android 10; Mobile) AppleWebKit/537.36'},
-          ).timeout(const Duration(seconds: 12));
-          if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-            final audFile = File('${tempDir.path}/story_${story.id}_narration.mp3');
-            await audFile.writeAsBytes(res.bodyBytes);
-            files.add(XFile(audFile.path, mimeType: 'audio/mpeg', name: '${safeTitle}_narration.mp3'));
-          }
-        }
-      } catch (e) {
-        debugPrint('Fresh audio synthesis retry failed: $e');
-      }
+    } catch (e) {
+      debugPrint('Audio share synthesis error: $e');
     }
 
     final shareText = '''📖 ${story.title}

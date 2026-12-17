@@ -1,8 +1,11 @@
+import 'dart:typed_data';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:story_weave_mobile_app/config/app_version.dart';
 import 'package:story_weave_mobile_app/main.dart';
 import 'package:story_weave_mobile_app/models/story_model.dart';
 import 'package:story_weave_mobile_app/services/api_service.dart';
+import 'package:story_weave_mobile_app/widgets/audio_player_widget.dart';
 
 void main() {
   testWidgets('Story Weave smoke test', (WidgetTester tester) async {
@@ -59,5 +62,62 @@ void main() {
       ),
       isFalse,
     );
+  });
+
+  test('AudioPlayerWidget slider stays at 0.0 when duration is zero and scrubs accurately when known', () {
+    expect(
+      AudioPlayerWidget.computeSliderProgress(
+        const Duration(seconds: 2),
+        Duration.zero,
+      ),
+      0.0,
+    );
+    expect(
+      AudioPlayerWidget.computeSliderProgress(
+        const Duration(seconds: 15),
+        const Duration(seconds: 60),
+      ),
+      0.25,
+    );
+  });
+
+  test('AudioPlayerWidget.estimateMp3Duration calculates valid duration from MPEG frames', () {
+    // Minimal synthetic MPEG-1 Layer III 128kbps 44100Hz frames (frame size = 417 bytes, ~26.122ms each)
+    final frameBytes = <int>[];
+    for (int f = 0; f < 40; f++) {
+      frameBytes.addAll([0xFF, 0xFB, 0x90, 0x00]); // sync, MPEG1 L3, 128kbps, 44100Hz, no padding
+      frameBytes.addAll(List<int>.filled(413, 0));
+    }
+    final dur = AudioPlayerWidget.estimateMp3Duration(Uint8List.fromList(frameBytes));
+    expect(dur.inMilliseconds, inInclusiveRange(1000, 1100)); // ~1.045s
+  });
+
+  test('ApiService splits long stories into TTS chunks and concatenates MP3 segments cleanly', () {
+    const sample = 'Title:\nClockwork Dawn\n\nStory:\nFirst sentence explores golden gears under bright morning light in a valley. Second sentence follows Tessa and Bramble walking gently across emerald bridges while listening to distant waterfalls.';
+    final chunks = ApiService.splitTextForTtsChunks(sample, maxChunkChars: 90);
+    expect(chunks.length, greaterThan(1));
+    expect(chunks.every((c) => c.length <= 90), isTrue);
+
+    final id3Header = <int>[0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 1, 2, 3, 4];
+    final mp3Body1 = <int>[0xFF, 0xFB, 0x90, 0x00, 10, 20];
+    final mp3Body2 = <int>[0xFF, 0xFB, 0x90, 0x00, 30, 40];
+    final joined = ApiService.concatenateMp3Chunks([
+      Uint8List.fromList([...id3Header, ...mp3Body1]),
+      Uint8List.fromList([...id3Header, ...mp3Body2]),
+    ]);
+    expect(joined.length, id3Header.length + mp3Body1.length + mp3Body2.length);
+  });
+
+  testWidgets('AudioPlayerWidget renders without end-time jump when audioUrl is set', (WidgetTester tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: AudioPlayerWidget(audioUrl: 'https://example.com/test.mp3'),
+        ),
+      ),
+    );
+    expect(find.text('AI Voice Narration'), findsOneWidget);
+    expect(find.textContaining('00:00 /'), findsOneWidget);
+    expect(find.byType(Slider), findsOneWidget);
   });
 }

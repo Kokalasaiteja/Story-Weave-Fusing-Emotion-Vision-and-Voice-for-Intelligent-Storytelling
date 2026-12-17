@@ -5,6 +5,8 @@ import 'services/storage_service.dart';
 import 'theme/app_theme.dart';
 import 'screens/home_screen.dart';
 
+final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -65,6 +67,7 @@ class _StoryWeaveAppState extends State<StoryWeaveApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
+      navigatorKey: rootNavigatorKey,
       title: 'Story Weave',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,

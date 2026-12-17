@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../config/app_version.dart';
+import '../main.dart';
 import '../theme/app_theme.dart';
 import 'app_update_dialog.dart';
 import 'day_night_switch.dart';
@@ -178,12 +179,6 @@ class CustomDrawer extends StatelessWidget {
           ),
           _buildNavItem(
             context: context,
-            icon: Icons.settings_rounded,
-            title: '⚙️ Server & Sync',
-            route: 'settings',
-          ),
-          _buildNavItem(
-            context: context,
             icon: Icons.star_rounded,
             title: '🌟 Motive & Vision',
             route: 'about',
@@ -249,8 +244,9 @@ class CustomDrawer extends StatelessWidget {
                 ),
               ),
               onTap: () {
+                final navContext = rootNavigatorKey.currentContext ?? context;
                 Navigator.of(context).pop();
-                AppUpdateChecker.checkAndPrompt(context, manual: true);
+                AppUpdateChecker.checkAndPrompt(navContext, manual: true);
               },
             ),
           ),

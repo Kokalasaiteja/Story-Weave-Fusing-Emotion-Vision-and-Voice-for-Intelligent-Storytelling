@@ -1,12 +1,12 @@
 class AppVersionConfig {
   static const String versionName = String.fromEnvironment(
     'APP_VERSION',
-    defaultValue: '1.0.1',
+    defaultValue: '1.0.2',
   );
 
   static const int buildNumber = int.fromEnvironment(
     'APP_BUILD_NUMBER',
-    defaultValue: 2,
+    defaultValue: 3,
   );
 
   static String get displayVersion => 'v$versionName';
@@ -16,8 +16,8 @@ class AppVersionConfig {
     required String remoteVersion,
     required int remoteBuildNumber,
   }) {
-    final localParts = _parseParts(versionName);
-    final remoteParts = _parseParts(remoteVersion);
+    final localParts = parseVersionParts(versionName);
+    final remoteParts = parseVersionParts(remoteVersion);
     final len = localParts.length > remoteParts.length
         ? localParts.length
         : remoteParts.length;
@@ -32,7 +32,7 @@ class AppVersionConfig {
     return false;
   }
 
-  static List<int> _parseParts(String raw) {
+  static List<int> parseVersionParts(String raw) {
     final clean =
         raw.trim().replaceFirst(RegExp(r'^v'), '').split(RegExp(r'[-+]')).first;
     return clean.split('.').map((e) => int.tryParse(e) ?? 0).toList();

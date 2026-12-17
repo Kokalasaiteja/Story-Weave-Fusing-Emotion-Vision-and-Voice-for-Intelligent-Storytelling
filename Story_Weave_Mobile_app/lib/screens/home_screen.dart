@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cached_network_image/cached_network_image.dart';
@@ -13,7 +14,6 @@ import '../widgets/day_night_switch.dart';
 import '../widgets/app_update_dialog.dart';
 import 'history_screen.dart';
 import 'about_screen.dart';
-import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
   final bool isDarkMode;
@@ -110,11 +110,9 @@ class _HomeScreenState extends State<HomeScreen> {
         }
       }
 
-      // Auto save to local history & sync if offline-generated earlier
+      // Auto save to library & automatically sync to shared public store across devices
       await StorageService.saveStory(story);
-      if (ApiService().lastGenerationUsedFallback) {
-        await StorageService.syncWithServer();
-      }
+      unawaited(StorageService.syncWithServer());
 
       if (mounted) {
         setState(() {
@@ -126,8 +124,8 @@ class _HomeScreenState extends State<HomeScreen> {
           SnackBar(
             content: Text(
               usedFallback
-                  ? '✨ Story woven in offline mode & saved to library!'
-                  : '✨ Story woven and synced with Story Weave!',
+                  ? '✨ Story woven & auto-saved to library!'
+                  : '✨ Story woven & auto-saved across devices!',
             ),
             backgroundColor: usedFallback
                 ? const Color(0xFF0284C7)
@@ -161,10 +159,6 @@ class _HomeScreenState extends State<HomeScreen> {
     if (route == 'history') {
       Navigator.of(context).push(
         MaterialPageRoute(builder: (_) => const HistoryScreen()),
-      );
-    } else if (route == 'settings') {
-      Navigator.of(context).push(
-        MaterialPageRoute(builder: (_) => const SettingsScreen()),
       );
     } else if (route == 'about') {
       Navigator.of(context).push(
@@ -222,15 +216,6 @@ class _HomeScreenState extends State<HomeScreen> {
           ],
         ),
         actions: [
-          IconButton(
-            tooltip: 'Server & Sync Settings',
-            icon: Icon(Icons.settings_outlined, color: primaryColor),
-            onPressed: () {
-              Navigator.of(context).push(
-                MaterialPageRoute(builder: (_) => const SettingsScreen()),
-              );
-            },
-          ),
           Center(
             child: Padding(
               padding: const EdgeInsets.only(right: 14),
@@ -724,6 +709,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     const SizedBox(height: 12),
                     AudioPlayerWidget(
                       audioUrl: _currentStory!.audioUrl,
+                      storyText: _currentStory!.storyText,
                       isSynthesizing: _isAudioSynthesizing,
                       onSynthesizeRequested: () async {
                         final messenger = ScaffoldMessenger.of(context);

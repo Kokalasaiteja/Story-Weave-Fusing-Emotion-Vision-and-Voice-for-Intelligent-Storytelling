@@ -6,6 +6,7 @@ import json
 import time
 import os
 import base64
+import zipfile
 import streamlit.components.v1 as components
 
 from story_store import (
@@ -14,10 +15,12 @@ from story_store import (
     build_pollinations_url,
     build_story_prompt,
     call_gemini_text,
+    clean_visual_scene_text,
     delete_saved_stories,
     delete_saved_story,
     extract_visual_prompt_simple,
     generate_dynamic_fallback_story,
+    get_storage_status,
     load_saved_stories,
     resolve_gemini_key,
     set_runtime_secrets,
@@ -171,6 +174,10 @@ if "input_desc" not in st.session_state:
     st.session_state.input_desc = ""
 if "selected_story_ids" not in st.session_state:
     st.session_state.selected_story_ids = set()
+if "active_share_story_id" not in st.session_state:
+    st.session_state.active_share_story_id = None
+if "creator_share_open" not in st.session_state:
+    st.session_state.creator_share_open = False
 
 # --------------------------------------------------
 # SECRETS / GEMINI CONFIG
@@ -346,13 +353,10 @@ div[data-baseweb="select"] {{
 /* Text Input and Text Area Container & Border Styling: Flawless Rounded Corners Touching Seamlessly */
 div[data-testid="stTextInputRootElement"],
 div[data-testid="stTextInputRootElement"] > div,
-div[data-testid="stTextAreaRootElement"],
-div[data-testid="stTextAreaRootElement"] > div,
 div[data-testid="stSelectbox"] > div,
 div[data-testid="stSelectbox"] > div > div,
 div[data-baseweb="input"],
 div[data-baseweb="base-input"],
-div[data-baseweb="textarea"],
 div[data-baseweb="select"],
 div[data-baseweb="select"] > div {{
     background: {input_bg} !important;
@@ -360,6 +364,29 @@ div[data-baseweb="select"] > div {{
     border: 1px solid {input_border} !important;
     border-radius: 12px !important;
     overflow: hidden !important;
+    box-shadow: none !important;
+    transition: border-color 0.25s ease, box-shadow 0.25s ease !important;
+}}
+
+div[data-testid="stTextArea"],
+div[data-testid="stTextAreaRootElement"],
+div[data-testid="stTextAreaRootElement"] > div,
+div[data-baseweb="textarea"] {{
+    display: block !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    width: 100% !important;
+}}
+
+div[data-testid="stTextAreaRootElement"],
+div[data-testid="stTextAreaRootElement"] > div,
+div[data-baseweb="textarea"] {{
+    background: {input_bg} !important;
+    background-color: {input_bg} !important;
+    border: 1px solid {input_border} !important;
+    border-radius: 12px !important;
+    min-height: 150px !important;
+    overflow: visible !important;
     box-shadow: none !important;
     transition: border-color 0.25s ease, box-shadow 0.25s ease !important;
 }}
@@ -392,10 +419,20 @@ div[data-baseweb="textarea"] textarea,
     color: {input_text} !important;
     -webkit-text-fill-color: {input_text} !important;
     padding: 10px 14px !important;
-    resize: none !important;
+    resize: vertical !important;
     overflow-x: hidden !important;
-    overflow-y: hidden !important;
+    overflow-y: auto !important;
     scrollbar-width: thin !important;
+}}
+
+div[data-testid="stTextAreaRootElement"] textarea,
+div[data-baseweb="textarea"] textarea,
+.stTextArea textarea {{
+    display: block !important;
+    visibility: visible !important;
+    opacity: 1 !important;
+    width: 100% !important;
+    min-height: 145px !important;
 }}
 
 .stTextArea textarea::-webkit-scrollbar,
@@ -1141,6 +1178,10 @@ html, body, .stApp, [data-testid="stAppViewContainer"], section[data-testid="stM
     min-height: calc(100vh - 6.5rem) !important;
 }}
 
+.block-container > div[data-testid="stVerticalBlock"]:first-child > div {{
+    flex-shrink: 0 !important;
+}}
+
 /* Push footer block to bottom, placing all remaining vertical space ABOVE the APK download section */
 div[data-testid="stVerticalBlock"] > div:has(.st-key-footer_block),
 div[data-testid="stVerticalBlock"] > div:has(.footer-container),
@@ -1646,7 +1687,32 @@ footer, [data-testid="stFooter"] {{
         padding-top: 1.25rem !important;
         padding-left: 0.85rem !important;
         padding-right: 0.85rem !important;
-        padding-bottom: 2rem !important;
+        padding-bottom: 5.5rem !important;
+    }}
+
+    /* Mobile Creator Input Responsiveness: guarantee Story Description / Concept is ALWAYS visible & scrollable */
+    div[data-testid="stTextArea"],
+    div[data-testid="stTextAreaRootElement"],
+    div[data-baseweb="textarea"] {{
+        display: block !important;
+        visibility: visible !important;
+        opacity: 1 !important;
+        width: 100% !important;
+        min-height: 150px !important;
+        height: auto !important;
+        overflow: visible !important;
+    }}
+
+    div[data-testid="stTextArea"] textarea {{
+        display: block !important;
+        visibility: visible !important;
+        opacity: 1 !important;
+        width: 100% !important;
+        min-height: 145px !important;
+        overflow-y: auto !important;
+        touch-action: pan-y !important;
+        -webkit-user-select: text !important;
+        user-select: text !important;
     }}
 
     /* Requirement 3: Smooth Checkbox Clicking on Mobile with 44x44 Touch Target */
@@ -2157,22 +2223,29 @@ def safe_generate_story(title, genre, description, key):
 def generate_visual_prompt(story_text, title, genre, key, used_fallback=False):
     if not used_fallback:
         prompt = f"""
-Extract ONE clear visual scene from the story.
+Extract ONE clear cinematic visual illustration prompt that directly depicts this story:
+
+Title: {title}
+Genre: {genre}
 
 Rules:
-- Describe only visible elements
-- Characters, environment, action
-- No emotions
-- Max 40 words
+- Describe ONLY visible subjects, characters, setting, and action from the story
+- Mention the main character(s) and exact setting so the artwork matches the narrative
+- No headings, no markdown, no quotes, no emotions
+- Single concise sentence under 35 words
 
 Story:
 {story_text}
 """
         visual_scene, _ = call_gemini_text(prompt, api_key=key, streamlit_secrets=getattr(st, "secrets", None))
         if visual_scene:
-            return visual_scene
+            return clean_visual_scene_text(visual_scene, title=title, max_chars=230)
 
-    return extract_visual_prompt_simple(story_text, title, genre)
+    return clean_visual_scene_text(
+        extract_visual_prompt_simple(story_text, title, genre),
+        title=title,
+        max_chars=230,
+    )
 
 
 def generate_image(story_text, title, genre, key, used_fallback=False):
@@ -2183,7 +2256,8 @@ def generate_image(story_text, title, genre, key, used_fallback=False):
 
     try:
         response = requests.get(image_url, timeout=45)
-        if response.status_code == 200:
+        ctype = (response.headers.get("content-type") or "").lower()
+        if response.status_code == 200 and ctype.startswith("image/"):
             return Image.open(BytesIO(response.content)), None
         return None, f"Image service returned HTTP {response.status_code}."
     except Exception as e:
@@ -2195,6 +2269,137 @@ def generate_audio(text):
     if not filename:
         raise RuntimeError(err or "Voice synthesis failed.")
     return str(MEDIA_DIR / filename), f"/media/{filename}"
+
+
+@st.cache_data(show_spinner=False, ttl=3600)
+def _fetch_remote_image_bytes(image_url: str) -> bytes:
+    if not image_url:
+        return b""
+    try:
+        res = requests.get(image_url, timeout=20)
+        ctype = (res.headers.get("content-type") or "").lower()
+        if res.status_code == 200 and ctype.startswith("image/") and res.content:
+            return res.content
+    except Exception:
+        pass
+    return b""
+
+
+def render_web_share_panel(
+    *,
+    title: str,
+    genre: str,
+    story_text: str,
+    image_url: str,
+    audio_file_path: str | None,
+    key_prefix: str,
+) -> None:
+    """Renders native Web Share API (text + image + audio) and a 1-click ZIP bundle fallback."""
+    safe_name = "".join(c if c.isalnum() or c in (" ", "_", "-") else "_" for c in (title or "story")).strip().replace(" ", "_") or "story"
+    formatted_text = (
+        f"📖 {title}\n"
+        f"Genre: {genre}\n\n"
+        f"{story_text}\n\n"
+        f"✨ Fusing Emotion, Vision & Voice — Woven with Story Weave AI\n"
+        f"Developed by Kokala Sai Teja"
+    )
+    img_bytes = _fetch_remote_image_bytes(image_url) if image_url else b""
+    audio_bytes = b""
+    if audio_file_path and os.path.exists(audio_file_path):
+        audio_bytes = read_binary_cached(audio_file_path)
+
+    zip_buf = BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{safe_name}_story.txt", formatted_text.encode("utf-8"))
+        if img_bytes:
+            zf.writestr(f"{safe_name}_illustration.png", img_bytes)
+        if audio_bytes:
+            zf.writestr(f"{safe_name}_narration.mp3", audio_bytes)
+    zip_bytes = zip_buf.getvalue()
+
+    c_zip, c_native = st.columns([1.0, 1.4])
+    with c_zip:
+        st.download_button(
+            label="📦 Download Bundle (.zip)",
+            data=zip_bytes,
+            file_name=f"{safe_name}_story_bundle.zip",
+            mime="application/zip",
+            key=f"{key_prefix}_dl_zip",
+            use_container_width=True,
+            help="Downloads Story Text (.txt), Illustration (.png), and Audio (.mp3) together.",
+        )
+
+    payload_json = json.dumps(
+        {
+            "title": f"Story Weave: {title}",
+            "text": formatted_text,
+            "imageUrl": image_url or "",
+            "safeName": safe_name,
+            "imgB64": base64.b64encode(img_bytes).decode("ascii") if img_bytes else "",
+            "audioB64": base64.b64encode(audio_bytes).decode("ascii") if audio_bytes else "",
+        }
+    )
+
+    btn_bg = "#00E5FF" if is_dark else "#0284C7"
+    btn_fg = "#080B12" if is_dark else "#FFFFFF"
+    status_fg = "#94A3B8" if is_dark else "#475569"
+
+    with c_native:
+        components.html(
+            f"""
+            <div style="font-family: 'Outfit', sans-serif; display:flex; flex-direction:column; gap:6px;">
+              <button id="swShareBtn" style="
+                width:100%; padding:10px 14px; border:none; border-radius:10px;
+                background:{btn_bg}; color:{btn_fg}; font-weight:700; font-size:14px;
+                cursor:pointer; box-shadow:0 4px 14px rgba(0,0,0,0.18);
+              ">📲 Share Text, Image &amp; Audio</button>
+              <div id="swShareStatus" style="font-size:12px; color:{status_fg}; min-height:16px;"></div>
+            </div>
+            <script>
+            (function() {{
+              const data = {payload_json};
+              const btn = document.getElementById('swShareBtn');
+              const statusEl = document.getElementById('swShareStatus');
+              function b64ToFile(b64, filename, mime) {{
+                const bin = atob(b64);
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                return new File([bytes], filename, {{ type: mime }});
+              }}
+              btn.addEventListener('click', async () => {{
+                statusEl.textContent = 'Preparing text, image & audio...';
+                try {{
+                  const files = [];
+                  if (data.imgB64) files.push(b64ToFile(data.imgB64, data.safeName + '_illustration.png', 'image/png'));
+                  if (data.audioB64) files.push(b64ToFile(data.audioB64, data.safeName + '_narration.mp3', 'audio/mpeg'));
+                  if (navigator.share) {{
+                    if (files.length && navigator.canShare && navigator.canShare({{ files }})) {{
+                      await navigator.share({{ title: data.title, text: data.text, files }});
+                      statusEl.textContent = 'Shared text, image & audio!';
+                      return;
+                    }}
+                    await navigator.share({{ title: data.title, text: data.text, url: data.imageUrl || window.location.href }});
+                    statusEl.textContent = 'Shared story & illustration link! Use Download Bundle for audio file.';
+                    return;
+                  }}
+                }} catch (err) {{
+                  if (err && err.name === 'AbortError') {{
+                    statusEl.textContent = 'Share cancelled.';
+                    return;
+                  }}
+                }}
+                try {{
+                  await navigator.clipboard.writeText(data.text + (data.imageUrl ? '\\n\\nIllustration: ' + data.imageUrl : ''));
+                  statusEl.textContent = 'Story text & image link copied! Use Download Bundle (.zip) for image + MP3 files.';
+                }} catch (_) {{
+                  statusEl.textContent = 'Use Download Bundle (.zip) on the left to share text, image & MP3.';
+                }}
+              }});
+            }})();
+            </script>
+            """,
+            height=74,
+        )
 
 # ==================================================
 # SCREEN 1: WEAVE / STORY CREATOR
@@ -2223,8 +2428,8 @@ if st.session_state.current_nav == "Weave":
     description = st.text_area(
         "Story Description / Concept",
         key="input_desc",
-        placeholder="Explain how red and white blood cells protect the human body in an engaging story.",
-        height=210
+        placeholder="Explain your story idea, characters, or lesson here...",
+        height=170
     )
 
     col_btn, col_spacer = st.columns([1, 1])
@@ -2238,6 +2443,7 @@ if st.session_state.current_nav == "Weave":
             st.warning("⚠️ Please provide both a Story Title and a Story Concept.")
         else:
             st.session_state.audio_path = None
+            st.session_state.creator_share_open = False
             st.session_state.image = None
             st.session_state.image_url = ""
             st.session_state.visual_prompt = ""
@@ -2278,7 +2484,8 @@ if st.session_state.current_nav == "Weave":
                     "updated_at": now_iso,
                     "source": "web",
                 })
-                st.success("🎉 Story woven and synced to shared library!")
+                total_public = len(load_saved_stories())
+                st.success(f"🎉 Story woven and auto-saved to the Shared Library ({total_public} stories visible to everyone)!")
                 if used_fallback:
                     st.info(f"ℹ️ Creative offline mode used ({fallback_reason or 'Gemini API unavailable'}).")
                 if img is None and img_err:
@@ -2315,13 +2522,29 @@ if st.session_state.current_nav == "Weave":
             if st.session_state.audio_path and os.path.exists(st.session_state.audio_path):
                 st.audio(st.session_state.audio_path)
                 safe_fname = "".join(c if c.isalnum() or c in (" ", "_", "-") else "_" for c in display_title).strip().replace(" ", "_") or "story"
-                st.download_button(
-                    label="⬇️ Download Narration (.mp3)",
-                    data=read_binary_cached(st.session_state.audio_path),
-                    file_name=f"{safe_fname}_narration.mp3",
-                    mime="audio/mp3",
-                    key="btn_creator_dl_audio",
-                )
+                c_cdl, c_cshare = st.columns([1.2, 1.0])
+                with c_cdl:
+                    st.download_button(
+                        label="⬇️ Download Narration (.mp3)",
+                        data=read_binary_cached(st.session_state.audio_path),
+                        file_name=f"{safe_fname}_narration.mp3",
+                        mime="audio/mp3",
+                        key="btn_creator_dl_audio",
+                        use_container_width=True,
+                    )
+                with c_cshare:
+                    if st.button("📤 Share Story, Image & Audio", key="btn_creator_share_toggle", use_container_width=True):
+                        st.session_state.creator_share_open = not st.session_state.creator_share_open
+                        st.rerun()
+                if st.session_state.creator_share_open:
+                    render_web_share_panel(
+                        title=display_title,
+                        genre=display_genre,
+                        story_text=st.session_state.story,
+                        image_url=st.session_state.image_url or "",
+                        audio_file_path=st.session_state.audio_path,
+                        key_prefix="creator",
+                    )
 
         with c_res_media:
             st.subheader("🖼 Visual Scene")
@@ -2344,6 +2567,12 @@ elif st.session_state.current_nav == "Library":
     st.caption("All generated stories are persisted in shared JSON storage (`data/saved_stories.json`) and synced with the Mobile App.")
 
     saved_stories = load_saved_stories()
+    storage_info = get_storage_status()
+    st.caption(
+        f"🌐 Shared Public Library • {len(saved_stories)} stories visible across devices"
+        if storage_info.get("cloud_persistent")
+        else f"📚 Shared Public Library • {len(saved_stories)} saved stories visible to everyone"
+    )
 
     c_search, c_filter, c_sync = st.columns([2.6, 1.0, 0.8])
     with c_search:
@@ -2425,29 +2654,50 @@ elif st.session_state.current_nav == "Library":
 
                         st.text_area("Story", value=item.get("story", ""), height=470, key=f"txt_{s_id}", label_visibility="collapsed")
                         
-                        # Audio Playback & Single Delete Option
+                        # Audio Playback, Share & Single Delete Option
                         st.markdown("##### 🎙️ Voice Narration Audio")
                         try:
                             saved_audio_file, _ = generate_audio(item.get("story", ""))
                             if saved_audio_file and os.path.exists(saved_audio_file):
                                 st.audio(saved_audio_file)
-                                c_dl, c_del = st.columns([2, 1])
+                                c_dl, c_shr, c_del = st.columns([1.4, 1.1, 1.0])
                                 with c_dl:
                                     safe_item_title = "".join(c if c.isalnum() or c in (" ", "_", "-") else "_" for c in item.get("title", "story")).strip().replace(" ", "_") or "story"
                                     st.download_button(
-                                        label="⬇️ Download Narration (.mp3)",
+                                        label="⬇️ Audio (.mp3)",
                                         data=read_binary_cached(saved_audio_file),
                                         file_name=f"{safe_item_title}_audio.mp3",
                                         mime="audio/mp3",
-                                        key=f"dl_saved_{s_id}"
+                                        key=f"dl_saved_{s_id}",
+                                        use_container_width=True,
                                     )
+                                with c_shr:
+                                    is_share_open = st.session_state.active_share_story_id == s_id
+                                    if st.button(
+                                        "✖️ Close Share" if is_share_open else "📤 Share All",
+                                        key=f"btn_share_{s_id}",
+                                        use_container_width=True,
+                                    ):
+                                        st.session_state.active_share_story_id = None if is_share_open else s_id
+                                        st.rerun()
                                 with c_del:
-                                    if st.button("🗑️ Delete Story", key=f"btn_single_del_{s_id}", use_container_width=True):
+                                    if st.button("🗑️ Delete", key=f"btn_single_del_{s_id}", use_container_width=True):
                                         delete_saved_story(s_id)
                                         st.session_state.selected_story_ids.discard(s_id)
                                         st.session_state.pop(f"chk_story_{s_id}", None)
+                                        if st.session_state.active_share_story_id == s_id:
+                                            st.session_state.active_share_story_id = None
                                         st.success(f"Deleted '{item.get('title')}'")
                                         st.rerun()
+                                if st.session_state.active_share_story_id == s_id:
+                                    render_web_share_panel(
+                                        title=item.get("title", "Story"),
+                                        genre=item.get("genre", "Science"),
+                                        story_text=item.get("story", ""),
+                                        image_url=item.get("image_url") or "",
+                                        audio_file_path=saved_audio_file,
+                                        key_prefix=f"lib_{s_id}",
+                                    )
                         except Exception as ea:
                             st.caption(f"Audio playback note: {ea}")
 

@@ -2,7 +2,7 @@ name: story_weave_mobile_app
 description: "Story Weave - Companion Mobile Application for Intelligent Multimodal Storytelling"
 publish_to: 'none'
 
-version: 1.0.1+2
+version: 1.0.2+3
 
 environment:
   sdk: ^3.12.2
