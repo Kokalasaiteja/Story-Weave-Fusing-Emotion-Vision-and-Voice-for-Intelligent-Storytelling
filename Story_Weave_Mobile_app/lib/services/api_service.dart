@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import '../config/app_version.dart';
 import '../models/story_model.dart';
+import 'edge_tts_service.dart';
 import 'storage_service.dart';
 
 enum ServerStatus { online, wakingUp, offline, checking }
@@ -338,7 +339,7 @@ class ApiService {
     final chunks = splitTextForTtsChunks(text, maxChunkChars: 180, maxChunks: 1);
     final sample = chunks.isNotEmpty ? chunks.first : cleanTextForTts(text);
     final encoded = Uri.encodeComponent(sample);
-    return 'https://translate.google.com/translate_tts?ie=UTF-8&q=$encoded&tl=en&client=tw-ob';
+    return 'https://translate.google.com/translate_tts?ie=UTF-8&q=$encoded&tl=en-IN&client=tw-ob';
   }
 
   StoryModel generateClientFallback(
@@ -440,7 +441,7 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
 
       final tempDir = await getTemporaryDirectory();
       final outFile = File(
-        '${tempDir.path}${Platform.pathSeparator}sw_full_${_stableHash(cacheSeed).toRadixString(16)}.mp3',
+        '${tempDir.path}${Platform.pathSeparator}sw_mohan_${_stableHash(cacheSeed).toRadixString(16)}.mp3',
       );
       if (outFile.existsSync() && outFile.lengthSync() > 1024) {
         return outFile.path;
@@ -453,9 +454,9 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
             return trimmed;
           }
         } else {
-          final isGoogleShortTts = trimmed.contains('translate.google.com') && clean.length > 200;
+          final isGoogleTts = trimmed.contains('translate.google.com');
           final isDeadLocal = _isLoopbackOrEmulatorHost(trimmed) && currentStatus != ServerStatus.online;
-          if (!isGoogleShortTts && !isDeadLocal) {
+          if (!isGoogleTts && !isDeadLocal) {
             try {
               final res = await http.get(
                 Uri.parse(trimmed),
@@ -473,7 +474,7 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
         }
       }
 
-      // Try live FastAPI audio endpoint if available and reachable.
+      // 1. Try live FastAPI audio endpoint if available (already uses Edge TTS Mohan voice).
       if (!_isLoopbackOrEmulatorHost(_baseUrl) || currentStatus == ServerStatus.online) {
         try {
           final apiRes = await http
@@ -497,7 +498,34 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
         } catch (_) {}
       }
 
-      // Multi-chunk full story MP3 synthesis so web-synced & mobile stories play and share completely.
+      // 2. Direct Edge TTS (te-IN-MohanNeural, then related en-IN-PrabhatNeural) right from mobile.
+      if (clean.isNotEmpty) {
+        for (final voice in const [
+          EdgeTtsService.defaultVoice,
+          EdgeTtsService.fallbackVoice,
+        ]) {
+          final edgeChunks = splitTextForTtsChunks(clean, maxChunkChars: 1400, maxChunks: 4);
+          final parts = <Uint8List>[];
+          bool failed = false;
+          for (final seg in edgeChunks) {
+            final bytes = await EdgeTtsService.synthesize(seg, voice: voice);
+            if (bytes == null || bytes.length <= 512) {
+              failed = true;
+              break;
+            }
+            parts.add(bytes);
+          }
+          if (!failed && parts.isNotEmpty) {
+            final combinedEdge = concatenateMp3Chunks(parts);
+            if (combinedEdge.length > 1024) {
+              await outFile.writeAsBytes(combinedEdge, flush: true);
+              return outFile.path;
+            }
+          }
+        }
+      }
+
+      // 3. Fallback: multi-chunk Indian-English (en-IN) TTS so full narration & sharing always succeed.
       final chunks = splitTextForTtsChunks(storyText, maxChunkChars: 175, maxChunks: 16);
       if (chunks.isEmpty) return null;
 
@@ -507,7 +535,7 @@ As evening settled peacefully over $setting, $name1 and $name2 looked back with 
         final batch = chunks.sublist(i, i + batchSize > chunks.length ? chunks.length : i + batchSize);
         final results = await Future.wait(batch.map((seg) async {
           try {
-            final ttsUrl = 'https://translate.google.com/translate_tts?ie=UTF-8&q=${Uri.encodeComponent(seg)}&tl=en&client=tw-ob';
+            final ttsUrl = 'https://translate.google.com/translate_tts?ie=UTF-8&q=${Uri.encodeComponent(seg)}&tl=en-IN&client=tw-ob';
             final res = await http.get(
               Uri.parse(ttsUrl),
               headers: {

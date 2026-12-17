@@ -1,3 +1,5 @@
+import asyncio
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -21,6 +23,13 @@ except ImportError:
     HAVE_GENAI = False
 
 try:
+    import edge_tts
+    HAVE_EDGE_TTS = True
+except ImportError:
+    edge_tts = None
+    HAVE_EDGE_TTS = False
+
+try:
     from gtts import gTTS
     HAVE_GTTS = True
 except ImportError:
@@ -40,6 +49,8 @@ STATIC_DIR.mkdir(parents=True, exist_ok=True)
 
 _STORE_LOCK = threading.Lock()
 GEMINI_MODEL = "gemini-4-hydrogen"
+DEFAULT_EDGE_TTS_VOICE = "te-IN-MohanNeural"
+FALLBACK_EDGE_TTS_VOICE = "en-IN-PrabhatNeural"
 _RUNTIME_SECRETS: Any = None
 
 
@@ -752,19 +763,57 @@ def clean_text_for_tts(text: str) -> str:
     return cleaned or text
 
 
-def synthesize_audio_file(text: str) -> Tuple[Optional[str], Optional[str]]:
-    if not HAVE_GTTS:
-        return None, "gTTS library is not installed."
+def _run_async_blocking(coro_fn):
+    try:
+        asyncio.get_running_loop()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(lambda: asyncio.run(coro_fn())).result(timeout=45)
+    except RuntimeError:
+        return asyncio.run(coro_fn())
+
+
+def synthesize_audio_file(text: str, voice: str = DEFAULT_EDGE_TTS_VOICE) -> Tuple[Optional[str], Optional[str]]:
+    if not HAVE_EDGE_TTS and not HAVE_GTTS:
+        return None, "No TTS library (edge-tts or gTTS) is installed."
     spoken_text = clean_text_for_tts(text)
     if not spoken_text:
         return None, "No text available for narration."
-    try:
-        file_hash = hashlib.md5(spoken_text.encode("utf-8")).hexdigest()[:12]
-        audio_filename = f"story_audio_{file_hash}.mp3"
-        audio_path = MEDIA_DIR / audio_filename
-        if not audio_path.exists():
-            tts = gTTS(spoken_text)
-            tts.save(str(audio_path))
+
+    resolved_voice = (voice or DEFAULT_EDGE_TTS_VOICE).strip()
+    file_hash = hashlib.md5(f"{resolved_voice}|{spoken_text}".encode("utf-8")).hexdigest()[:12]
+    audio_filename = f"story_audio_{file_hash}.mp3"
+    audio_path = MEDIA_DIR / audio_filename
+    if audio_path.exists() and audio_path.stat().st_size > 512:
         return audio_filename, None
-    except Exception as e:
-        return None, str(e)
+
+    edge_err: Optional[str] = None
+    if HAVE_EDGE_TTS:
+        for candidate_voice in (resolved_voice, FALLBACK_EDGE_TTS_VOICE):
+            try:
+                tmp_path = MEDIA_DIR / f".tmp_{audio_filename}"
+
+                async def _save_edge(v=candidate_voice, out=str(tmp_path)):
+                    comm = edge_tts.Communicate(spoken_text, voice=v)
+                    await comm.save(out)
+
+                _run_async_blocking(_save_edge)
+                if tmp_path.exists() and tmp_path.stat().st_size > 512:
+                    os.replace(tmp_path, audio_path)
+                    return audio_filename, None
+            except Exception as e:
+                edge_err = str(e)
+
+    if HAVE_GTTS:
+        try:
+            tts = gTTS(spoken_text, lang="en", tld="co.in")
+            tts.save(str(audio_path))
+            return audio_filename, None
+        except Exception:
+            try:
+                tts = gTTS(spoken_text)
+                tts.save(str(audio_path))
+                return audio_filename, None
+            except Exception as ge:
+                return None, f"TTS error: {edge_err or ge}"
+
+    return None, edge_err or "TTS synthesis failed."

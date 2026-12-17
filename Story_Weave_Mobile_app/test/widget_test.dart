@@ -5,6 +5,7 @@ import 'package:story_weave_mobile_app/config/app_version.dart';
 import 'package:story_weave_mobile_app/main.dart';
 import 'package:story_weave_mobile_app/models/story_model.dart';
 import 'package:story_weave_mobile_app/services/api_service.dart';
+import 'package:story_weave_mobile_app/services/edge_tts_service.dart';
 import 'package:story_weave_mobile_app/widgets/audio_player_widget.dart';
 
 void main() {
@@ -106,6 +107,29 @@ void main() {
       Uint8List.fromList([...id3Header, ...mp3Body2]),
     ]);
     expect(joined.length, id3Header.length + mp3Body1.length + mp3Body2.length);
+  });
+
+  test('EdgeTtsService generates exact v2 Sec-MS-GEC token, XML escaping & audio frames', () {
+    expect(
+      EdgeTtsService.generateSecMsGecV2(1700000000.0),
+      equals('2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2'),
+    );
+    expect(
+      EdgeTtsService.generateSecMsGecV2(1760000000.0),
+      equals('6D50DDDB91812C33-DD68EFB01898B0750C9797D51A5FF93471DFDAE6888A1039D532CBDCCE54545D'),
+    );
+    expect(EdgeTtsService.escapeXml('A & B <C>'), equals('A &amp; B &lt;C&gt;'));
+
+    const header = 'X-RequestId:abc\r\nPath:audio\r\nContent-Type:audio/mpeg';
+    final headerBytes = header.codeUnits;
+    final payload = <int>[0xFF, 0xFB, 0x90, 0x00];
+    final frame = Uint8List.fromList([
+      (headerBytes.length >> 8) & 0xFF,
+      headerBytes.length & 0xFF,
+      ...headerBytes,
+      ...payload,
+    ]);
+    expect(EdgeTtsService.extractAudioFromBinaryFrame(frame), equals(Uint8List.fromList(payload)));
   });
 
   testWidgets('AudioPlayerWidget renders without end-time jump when audioUrl is set', (WidgetTester tester) async {

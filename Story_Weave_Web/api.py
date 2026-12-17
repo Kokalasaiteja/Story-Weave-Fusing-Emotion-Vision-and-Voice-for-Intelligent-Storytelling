@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 
 from story_store import (
     BASE_DIR,
+    HAVE_EDGE_TTS,
     HAVE_GENAI,
     HAVE_GTTS,
     MEDIA_DIR,
@@ -88,6 +89,7 @@ def health_check():
         "app": "Story Weave",
         "timestamp": time.time(),
         "gemini_available": HAVE_GENAI and bool(resolve_gemini_key()),
+        "edge_tts_available": HAVE_EDGE_TTS,
         "gtts_available": HAVE_GTTS,
     }
 
@@ -191,8 +193,8 @@ async def generate_all(req: StoryRequest):
 
 @app.post("/api/generate_audio")
 async def generate_audio(req: AudioRequest):
-    if not HAVE_GTTS:
-        raise HTTPException(status_code=500, detail="gTTS engine is not available on this server.")
+    if not HAVE_EDGE_TTS and not HAVE_GTTS:
+        raise HTTPException(status_code=500, detail="No TTS engine is available on this server.")
     audio_filename, err = await asyncio.to_thread(synthesize_audio_file, req.text)
     if not audio_filename:
         raise HTTPException(status_code=500, detail=err or "Audio synthesis failed.")
